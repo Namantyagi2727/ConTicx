@@ -30,7 +30,14 @@
 
 import { redis } from "./redis";
 import { errorKind, logEvent } from "./log";
-import { cancelPayment, retrievePayment, type ProviderPayment, type RetrievePaymentResult } from "./stripe";
+import {
+  cancelPayment,
+  listRefunds,
+  retrievePayment,
+  type ProviderPayment,
+  type ProviderRefund,
+  type RetrievePaymentResult,
+} from "./stripe";
 import { closePaymentOrder, readPaymentOrder, tierHasOrders } from "./payment-orders";
 import {
   DEMAND_WINDOW_SECONDS,
@@ -42,6 +49,7 @@ import {
   WEBHOOK_EVENT_TTL_SECONDS,
 } from "./constants";
 import { installationMatches } from "./installation";
+import { bookPaidPayment } from "./ledger-sync";
 import { bindPaymentToOrder, decideFromStatus, type Decision } from "./payment-policy";
 import type { Order, OrderStatus } from "./types";
 import { redisKeyPrefix, rk } from "./redis-keys";
@@ -397,6 +405,71 @@ end
 return {'OK', tostring(cur)}
 `;
 
+// A booked sale: the order is paid, and as many tickets are returned as
+// Postgres says. The number of returned tickets only goes up, and only the
+// difference frees seats, so a late, repeated or older call changes nothing.
+// An order returned before this runs for the first time is never paid with
+// all its tickets, not even for a moment.
+//
+// Returns: {'OK', status} | {'NOOP', status} | {'CONFLICT', status}
+//        | {'NOT_FOUND'} | {'ERR', reason}
+const APPLY_PAID_SCRIPT = `
+local orderKey = KEYS[1]
+local invKey = KEYS[2]
+local holdsKey = KEYS[3]
+local orderId = ARGV[1]
+local returned = tonumber(ARGV[2])
+local maxInv = tonumber(ARGV[3])
+
+if not maxInv or maxInv < 1 then return {'ERR', 'bad_max'} end
+local raw = redis.call('GET', orderKey)
+if not raw then return {'NOT_FOUND'} end
+local ok, order = pcall(cjson.decode, raw)
+if not ok or type(order) ~= 'table' then return {'ERR', 'bad_order_json'} end
+
+local qty = order['quantity']
+if type(qty) ~= 'number' or qty ~= math.floor(qty) or qty < 1 or qty > maxInv then
+  return {'ERR', 'bad_quantity'}
+end
+if not returned or returned ~= math.floor(returned) or returned < 0 or returned > qty then
+  return {'ERR', 'bad_returned'}
+end
+local cur = order['status']
+if cur ~= 'pending' and cur ~= 'succeeded' and cur ~= 'refunded' then
+  return {'CONFLICT', tostring(cur)}
+end
+
+local before = order['ticketsReturned']
+if before == nil or before == cjson.null then before = 0 end
+if type(before) ~= 'number' or before ~= math.floor(before) or before < 0 or before > qty then
+  return {'ERR', 'bad_tickets_returned'}
+end
+local target = math.max(before, returned)
+local free = target - before
+local status = 'succeeded'
+if target == qty then status = 'refunded' end
+if free == 0 and cur == status then return {'NOOP', status} end
+
+local holdsType = redis.call('TYPE', holdsKey).ok
+if holdsType ~= 'zset' and holdsType ~= 'none' then return {'ERR', 'holds_type'} end
+if free > 0 then
+  if redis.call('TYPE', invKey).ok ~= 'string' then return {'ERR', 'inv_missing'} end
+  local cs = redis.call('GET', invKey)
+  if not (cs == '0' or string.match(cs, '^[1-9]%d*$')) then return {'ERR', 'inv_nan'} end
+  local curCount = tonumber(cs)
+  if not curCount or curCount > maxInv then return {'ERR', 'inv_range'} end
+  if curCount + free > maxInv then return {'ERR', 'inv_overflow'} end
+end
+
+-- Writes only below this line; everything above was checked first.
+order['status'] = status
+order['ticketsReturned'] = target
+redis.call('SET', orderKey, cjson.encode(order))
+redis.call('ZREM', holdsKey, orderId)
+if free > 0 then redis.call('INCRBY', invKey, free) end
+return {'OK', status}
+`;
+
 // payment-id attachment: set ONLY the paymentId field on whatever the
 // current stored order is. Never rewrites status or re-adds a hold (so
 // it cannot resurrect a resolved order), treats re-attaching the same id
@@ -715,6 +788,8 @@ async function reapExpiredHolds(): Promise<void> {
         // retries it. Logged by error class only: an error message can embed
         // Redis command arguments (an order JSON with its owner hash).
         logEvent("error", "expiry.hold_left_pending", { orderId, errorKind: errorKind(err) });
+        // Behind the others, so holds that keep failing can't block the queue.
+        await deferHold(orderId).catch(() => {});
         continue;
       }
       // Budget exhausted: start no more provider work this pass. Every hold
@@ -728,6 +803,12 @@ async function reapExpiredHolds(): Promise<void> {
   } finally {
     reapInFlight = null;
   }
+}
+
+// Null, "not known yet", when the budget is used up: the hold then waits.
+async function refundsWithinBudget(paymentId: string): Promise<ProviderRefund[] | null> {
+  const read = await withProviderBudget((timeoutMs) => listRefunds(paymentId, { timeoutMs }));
+  return read.started ? read.value : null;
 }
 
 async function installationIsOurs(): Promise<boolean> {
@@ -968,7 +1049,7 @@ export async function peekBookingAttempt(
 
 // Guarded compare-and-set status transition with its inventory effect.
 // Exposed for callers that need the precise outcome (and for tests);
-// updateOrderStatus and markOrderRefunded wrap it with fixed semantics.
+// updateOrderStatus wraps it with fixed semantics.
 export async function transitionOrder(
   id: string,
   from: OrderStatus,
@@ -1017,17 +1098,6 @@ const RELEASING_STATUSES: ReadonlySet<OrderStatus> = new Set<OrderStatus>(["fail
 // no-op, never a second inventory release.
 export async function updateOrderStatus(id: string, status: OrderStatus): Promise<void> {
   await transitionOrder(id, "pending", status, RELEASING_STATUSES.has(status));
-}
-
-// Marks a succeeded order refunded and releases its inventory, exactly
-// once. Returns true only when THIS call performed the transition; a
-// duplicate/retried/concurrent refund returns false (already refunded,
-// or not in a refundable state) and causes no second release. This is
-// the local idempotency guard the refund route relies on. It does NOT
-// make the refund at Stripe idempotent; this guarantee is only about local
-// inventory accounting.
-export async function markOrderRefunded(id: string): Promise<boolean> {
-  return (await transitionOrder(id, "succeeded", "refunded", true)) === "applied";
 }
 
 // Attaches the provider payment id to an existing order without
@@ -1187,7 +1257,13 @@ export function reconcileResultReason(r: ReconcileResult): string {
 // Applies the single transition a decision justifies, atomically, and
 // records reconciliation for outcomes that collide with an already-terminal
 // order (a late conflict). Uses readOrder (no reap).
-async function applyDecision(order: Order, decision: Decision): Promise<ReconcileResult> {
+async function applyDecision(
+  order: Order,
+  payment: ProviderPayment,
+  decision: Decision,
+  readRefunds?: ReadRefunds
+): Promise<ReconcileResult> {
+  if (decision.action === "succeed") return settlePaid(order, payment, readRefunds);
   if (decision.action === "pending") {
     // Non-terminal: no guessed terminal outcome. Caller decides whether to
     // retry (webhook / status) or attempt cancellation (expiry).
@@ -1195,9 +1271,7 @@ async function applyDecision(order: Order, decision: Decision): Promise<Reconcil
   }
 
   const tr = await transitionOrder(order.id, "pending", decision.to, decision.release);
-  if (tr === "applied" || tr === "noop") {
-    return { result: decision.action === "succeed" ? "paid" : "released" };
-  }
+  if (tr === "applied" || tr === "noop") return { result: "released" };
   if (tr === "conflict") {
     // Late / conflicting evidence: the order is already in a different
     // terminal state. Do NOT overwrite it; record the conflict.
@@ -1207,6 +1281,55 @@ async function applyDecision(order: Order, decision: Decision): Promise<Reconcil
   }
   // not_found / error — the order vanished or a data error; retryable.
   return { result: "transient", reason: `transition_${tr}` };
+}
+
+// Money first, ticket second: the payment and its refunds go into the books,
+// and only then does the order become paid. If anything here fails, the order
+// stays as it is and the next message, status check or expiry pass repeats it.
+type ReadRefunds = (paymentId: string) => Promise<ProviderRefund[] | null>;
+
+async function settlePaid(
+  order: Order,
+  payment: ProviderPayment,
+  readRefunds?: ReadRefunds
+): Promise<ReconcileResult> {
+  const booked = await bookPaidPayment(payment, readRefunds);
+  if (booked.kind === "not_ready") return { result: "transient", reason: booked.reason };
+  if (booked.kind === "refused") return notBookable(order.id);
+  if (booked.kind === "unmatched") {
+    await flagMoney(order.id, "not_this_orders_payment");
+    return { result: "unmatched_money", reason: "not_this_orders_payment" };
+  }
+  const applied = await applyPaidOrder(order, booked.returnedTickets);
+  if (applied === "applied" || applied === "noop") {
+    // Somebody refunded part of it outside the app. Which ticket that was for,
+    // only a person can say.
+    if (booked.outsideRefund && booked.returnedTickets < order.quantity) {
+      await flagForReconciliation(order.id, "refund_outside_app");
+    }
+    return { result: "paid" };
+  }
+  if (applied === "conflict") {
+    const current = (await readOrder(order.id))?.status ?? order.status;
+    await flagForReconciliation(order.id, `conflict_succeeded_over_${current}`);
+    return { result: "conflict", current };
+  }
+  return { result: "transient", reason: `apply_paid_${applied}` };
+}
+
+// See APPLY_PAID_SCRIPT.
+export async function applyPaidOrder(order: Order, returnedTickets: number): Promise<TransitionResult> {
+  const result = await evalScript(
+    APPLY_PAID_SCRIPT,
+    [orderKey(order.id), inventoryKey(order.eventId, order.tierName), pendingHoldsKey()],
+    [order.id, String(returnedTickets), String(MAX_INVENTORY)]
+  );
+  const code = resultCode(result);
+  if (code === "OK") return "applied";
+  if (code === "NOOP") return "noop";
+  if (code === "CONFLICT") return "conflict";
+  if (code === "NOT_FOUND") return "not_found";
+  return "error";
 }
 
 // Reconcile a KNOWN, already-retrieved provider payment against its order.
@@ -1228,20 +1351,41 @@ export async function reconcileRetrievedPayment(
     if (row?.closed) return notThisOrder(pp, `order_${row.closed}`);
     return { result: "not_ready", reason: bound.reason };
   }
-  return applyDecision(order, decideFromStatus(pp.status));
+  return applyDecision(order, pp, decideFromStatus(pp.status));
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // A payment that names one of our orders but can't be applied to it. Unpaid,
-// it means nothing. Paid, it is somebody's money: record it for a person.
-async function notThisOrder(pp: ProviderPayment, reason: string): Promise<ReconcileResult> {
+// it means nothing. Paid, it is somebody's money: flag it for a person and book
+// it. If booking isn't possible yet, the caller must come back.
+async function notThisOrder(
+  pp: ProviderPayment,
+  reason: string,
+  readRefunds?: ReadRefunds
+): Promise<ReconcileResult> {
   if (pp.status !== "succeeded" || !pp.orderId || !UUID_RE.test(pp.orderId)) {
     return { result: "mismatch", reason };
   }
-  await flagForReconciliation(pp.orderId, `money_without_order_${reason}`);
-  logEvent("error", "payment.unmatched_money", { orderId: pp.orderId, reason });
-  return { result: "unmatched_money", reason };
+  await flagMoney(pp.orderId, reason);
+  if (pp.livemode) return { result: "unmatched_money", reason };
+  const booked = await bookPaidPayment(pp, readRefunds);
+  if (booked.kind === "refused") return notBookable(pp.orderId);
+  return booked.kind === "not_ready"
+    ? { result: "transient", reason: booked.reason }
+    : { result: "unmatched_money", reason };
+}
+
+// Paid, but the books refuse it. The seats stay held and a person is told.
+async function notBookable(orderId: string): Promise<ReconcileResult> {
+  await flagForReconciliation(orderId, "money_not_bookable");
+  logEvent("error", "payment.not_bookable", { orderId });
+  return { result: "transient", reason: "not_bookable" };
+}
+
+async function flagMoney(orderId: string, reason: string): Promise<void> {
+  await flagForReconciliation(orderId, `money_without_order_${reason}`);
+  logEvent("error", "payment.unmatched_money", { orderId, reason });
 }
 
 // Retrieve + reconcile by payment id. Used by the webhook (which has only a
@@ -1271,9 +1415,14 @@ async function reconcileKnownOrder(
       : { result: "transient", reason: "provider_unavailable" };
   }
   const bound = bindPaymentToOrder(order, retrieved.payment, paymentId);
-  if (bound.kind === "reject") return notThisOrder(retrieved.payment, bound.reason);
+  if (bound.kind === "reject") return notThisOrder(retrieved.payment, bound.reason, refundsWithinBudget);
   if (bound.kind === "retry") return { result: "not_ready", reason: bound.reason };
-  return applyDecision(order, decideFromStatus(retrieved.payment.status));
+  return applyDecision(
+    order,
+    retrieved.payment,
+    decideFromStatus(retrieved.payment.status),
+    refundsWithinBudget
+  );
 }
 
 // Lightweight "how much interest is this event getting right now"

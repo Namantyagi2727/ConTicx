@@ -18,6 +18,7 @@ import {
 } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
+import { accountTotals, expectBooksMatchStripe } from "../helpers/books";
 import { createOwnedOrder, newGuest, orderRequest } from "../helpers/guest";
 import { beforeRedisCommandOnce, failRedisCommand, rejectRequests, waitFor } from "../helpers/faults";
 import { makeOrder } from "../helpers/orders";
@@ -386,8 +387,9 @@ describe("[regression] an expired order without a saved payment", () => {
     expect((await readPaymentOrder(orderId))?.closed).toBeNull();
   });
 
-  it("does not free the seat when Redis has a payment that Postgres doesn't, and settles it later", async () => {
-    // Must not happen: the two stores disagree. Then Stripe decides.
+  it("does not free the seat when Redis has a payment that Postgres doesn't, and books the money as owed", async () => {
+    // Must not happen: the two stores disagree. It is not the payment Postgres
+    // saved for this order, so it buys no ticket and goes to a person.
     const orderId = await seedUnpaidExpiredOrder();
     const before = await counter();
     getFake().seedPayment({ id: "pi_only_redis", orderId, amount: 11000, status: "succeeded" });
@@ -412,8 +414,14 @@ describe("[regression] an expired order without a saved payment", () => {
     expect(await inIndex(orderId)).toBe(true);
 
     await runExpiryPass();
-    expect(await statusOf(orderId)).toBe("succeeded");
-    expect(await counter()).toBe(before);
+    await runExpiryPass();
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(before); // still nothing freed
+    expect(await accountTotals()).toMatchObject({ sales: 0, owed_to_buyers: -11000 });
+    await expectBooksMatchStripe();
+    expect(await flagOf(orderId)).toBe("money_without_order_not_this_orders_payment");
+    expect(await inReconcileIndex(orderId)).toBe(true);
+    expect(await inIndex(orderId)).toBe(false);
   });
 
   it("closed in Postgres but not freed in Redis: the next pass frees it, once", async () => {
@@ -521,11 +529,11 @@ describe("[regression] inconclusive cancellation outcomes are recorded", () => {
     }
   );
 
-  it("if recording the cancel-outcome flag fails, the hold stays in pending work untouched", async () => {
+  it("if recording the cancel-outcome flag fails, the hold stays in pending work, behind the others", async () => {
     const { orderId } = await createOrder();
     const afterReserve = await counter();
     await expireHold(orderId);
-    const scoreBefore = await r.zscore("pending_holds", orderId);
+    const scoreBefore = Number(await r.zscore("pending_holds", orderId));
     const undoReject = rejectRequests((url) => url.endsWith("/cancel"));
     const undoFail = failRedisCommand(isReconcileRecord);
     try {
@@ -539,7 +547,11 @@ describe("[regression] inconclusive cancellation outcomes are recorded", () => {
     expect(await counter()).toBe(afterReserve);
     expect(await getReconciliationFlag(orderId)).toBeNull(); // not recorded...
     expect(await inReconcileIndex(orderId)).toBe(false);
-    expect(await r.zscore("pending_holds", orderId)).toBe(scoreBefore); // ...so not moved
+    // ...so still pending work, only later in the queue.
+    expect(Number(await r.zscore("pending_holds", orderId))).toBeGreaterThan(scoreBefore);
+    await runExpiryPass();
+    expect(await statusOf(orderId)).toBe("expired");
+    expect(await counter()).toBe(afterReserve + 1);
   });
 
   it.each(["succeeded", "canceled"])(
@@ -774,6 +786,54 @@ describe("[regression] lazy expiry work is bounded", () => {
   });
 });
 
+describe("holds that can't be settled don't block the others", () => {
+  it("a paid one the books refuse stays held, flagged and in the queue, and is settled once that is right", async () => {
+    const { orderId, paymentId } = await createOrder();
+    const held = await counter();
+    getFake().pay(paymentId);
+    const movement = getFake().allMovements()[0];
+    movement.currency = "eur";
+    await expireHold(orderId);
+    await runExpiryPass();
+
+    expect(cancelCalls()).toBe(0);
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(held);
+    expect(await flagOf(orderId)).toBe("money_not_bookable");
+    expect(await inIndex(orderId)).toBe(true);
+
+    movement.currency = "usd";
+    await runExpiryPass();
+    expect(await statusOf(orderId)).toBe("succeeded");
+    expect(await counter()).toBe(held);
+    await expectBooksMatchStripe();
+  });
+
+  it(`${HOLD_EXPIRY_BATCH_SIZE} whose pass throws go behind an ordinary one that ended later`, async () => {
+    const stuck: string[] = [];
+    for (let i = 0; i < HOLD_EXPIRY_BATCH_SIZE; i++) {
+      // Postgres refuses such an owner, so closing the order throws.
+      const order = makeOrder({ ownerHash: "broken", holdExpiresAt: Date.now() - 120_000 + i });
+      await r.set(`order:${order.id}`, order);
+      await r.zadd("pending_holds", { score: order.holdExpiresAt, member: order.id });
+      stuck.push(order.id);
+    }
+    const ordinary = await seedStrandedOrder();
+    const before = await counter();
+
+    await runExpiryPass(); // only the stuck ones fit in this pass
+    expect(await statusOf(ordinary)).toBe("pending");
+    await runExpiryPass();
+
+    expect(await statusOf(ordinary)).toBe("expired");
+    expect(await counter()).toBe(before + 1);
+    for (const id of stuck) {
+      expect(await statusOf(id)).toBe("pending"); // nothing guessed
+      expect(await inIndex(id)).toBe(true);
+    }
+  });
+});
+
 describe("[regression] expiry time budget", () => {
   // Creates n orders FIRST (each creation runs its own expiry pass), then
   // pays each one at Stripe and expires every hold.
@@ -790,7 +850,7 @@ describe("[regression] expiry time budget", () => {
   it("a slow Stripe exhausts the pass budget without starting the remaining work", async () => {
     const ids = await expiredPaidOrders(4);
     const before = await counter();
-    getFake().delayMs = 400;
+    getFake().delayMs = 200; // two calls per paid hold: the payment and its refunds
     process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "1000";
     const reads0 = paymentReads();
 
@@ -798,8 +858,8 @@ describe("[regression] expiry time budget", () => {
     await runExpiryPass();
     const elapsed = Date.now() - t0;
 
-    // 400 + 400 ms spent; 200 ms left is under the 250 ms minimum, so the
-    // third read is never started.
+    // Two holds took 4 x 200 ms; 200 ms left is under the 250 ms minimum, so
+    // the third read is never started.
     expect(paymentReads() - reads0).toBe(2);
     const statuses = await Promise.all(ids.map(statusOf));
     expect(statuses.filter((s) => s === "succeeded")).toHaveLength(2);
@@ -844,7 +904,7 @@ describe("[regression] expiry time budget", () => {
 
   it("the several expiry passes of ONE request share one budget", async () => {
     const ids = await expiredPaidOrders(4);
-    getFake().delayMs = 400;
+    getFake().delayMs = 200; // two calls per paid hold
     process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "1000";
     const guest = await newGuest(); // no calls to Stripe
     const reads0 = paymentReads();

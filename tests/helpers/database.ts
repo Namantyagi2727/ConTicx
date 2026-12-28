@@ -28,6 +28,12 @@ export async function prepareTestDatabase(): Promise<void> {
   }
 }
 
+// The books refuse to be emptied. Only here, and only as superuser of a
+// throwaway database, the refusing triggers are off for one transaction.
 export async function emptyTestDatabase(): Promise<void> {
-  await adminDb()`truncate conticx.payment_order, conticx.installation`;
+  await adminDb().begin(async (tx) => {
+    await tx`set local session_replication_role = replica`;
+    await tx`truncate conticx.line, conticx.entry, conticx.refund_request, conticx.payment_order,
+                      conticx.installation restart identity`;
+  });
 }

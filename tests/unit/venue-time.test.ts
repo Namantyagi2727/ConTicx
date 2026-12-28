@@ -166,6 +166,7 @@ describe("[regression] venue-time display in rendered pages (UTC server)", () =>
       amountCents: 3500,
       currency: "USD",
       status: "succeeded",
+      ticketsReturned: 0,
       holdExpiresAt: 0,
       createdAt: 0,
     };

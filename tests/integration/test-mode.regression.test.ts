@@ -18,6 +18,7 @@ import { testPaymentsConfigured } from "@/lib/app-mode";
 import { closeDb } from "@/lib/db";
 import { forgetInstallation } from "@/lib/installation";
 import type { Order } from "@/lib/types";
+import { adminDb } from "../helpers/database";
 import { rejectRequests } from "../helpers/faults";
 import { createOwnedOrder, guestRequest, newGuest, orderRequest } from "../helpers/guest";
 import { makeTestRedis, snapshotRedis } from "../helpers/redis";
@@ -174,6 +175,26 @@ describe("a server restarted with another Stripe account", () => {
 
     expect(getFake().createCalls()).toHaveLength(0);
     expect(await retry.text()).not.toContain("_secret_");
+  });
+});
+
+describe("a Stripe account that settles in another currency", () => {
+  it("takes no booking: no order, no seat, no payment", async () => {
+    const guest = await newGuest();
+    getFake().accountCurrency = "eur";
+    const before = await snapshotRedis(r);
+
+    const res = await createOrderRoute(orderRequest(guest));
+
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("payments_unavailable");
+    expect(getFake().createCalls()).toHaveLength(0);
+    expect(await adminDb()`select 1 from conticx.payment_order`).toHaveLength(0);
+    expect((await r.keys("*")).filter((k) => /^(order|installation|guest_orders|booking_attempt):?/.test(k))).toEqual([]);
+    expect(await snapshotRedis(r)).toBe(before);
+
+    getFake().accountCurrency = "usd";
+    expect((await createOrderRoute(orderRequest(guest))).status).toBe(200);
   });
 });
 

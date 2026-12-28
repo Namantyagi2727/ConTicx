@@ -99,6 +99,24 @@ function refuseNextCreate(options: { forward: boolean; arrived?: () => void; unt
   };
 }
 
+describe("the size of a booking request", () => {
+  it("is read up to 4 KB; one byte more is refused before anything happens", async () => {
+    const guest = await newGuest();
+    const sized = (bytes: number) => {
+      const body = { ...VIP, quantity: 1, attemptId: randomUUID(), more: "" };
+      body.more = "x".repeat(bytes - JSON.stringify(body).length);
+      return createOrderRoute(orderRequest(guest, body));
+    };
+    const before = await snapshotRedis(r);
+    expect((await sized(4097)).status).toBe(400);
+    expect((await sized(1_000_000)).status).toBe(400);
+    expect(await snapshotRedis(r)).toBe(before);
+    expect(getFake().createCalls()).toHaveLength(0);
+    expect(await paymentRows()).toEqual([]);
+    expect((await sized(4096)).status).toBe(200);
+  });
+});
+
 describe("one booking attempt, one order", () => {
   it("turns six identical requests at once into one order, one hold and one payment", async () => {
     const guest = await newGuest();

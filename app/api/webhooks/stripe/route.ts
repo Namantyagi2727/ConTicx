@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { errorKind, runLogged, type RequestLog } from "@/lib/log";
 import { bookingUnavailable } from "@/lib/app-mode";
 import { isWebhookEventProcessed, markWebhookEventProcessed, reconcilePaymentById } from "@/lib/store";
+import { installationMatches } from "@/lib/installation";
 import { isValidPaymentId } from "@/lib/stripe";
 import { readBoundedBody, verifyWebhook, WEBHOOK_SIGNATURE_HEADER } from "@/lib/webhook-security";
 
@@ -17,7 +18,18 @@ const HANDLED = new Set([
   "payment_intent.succeeded",
   "payment_intent.canceled",
   "payment_intent.payment_failed",
+  "charge.updated",
+  "charge.refunded",
+  "refund.created",
+  "refund.updated",
+  "refund.failed",
 ]);
+
+// The payment a message is about: the object itself, or the one it names.
+function paymentIdOf(object: unknown): unknown {
+  const o = object as { object?: unknown; id?: unknown; payment_intent?: unknown } | null | undefined;
+  return o?.object === "payment_intent" ? o.id : o?.payment_intent;
+}
 
 export async function POST(request: Request) {
   return runLogged("webhook.receive", request, (log) => handle(request, log));
@@ -61,7 +73,7 @@ async function handle(request: Request, log: RequestLog): Promise<Response> {
   if (!HANDLED.has(event.type)) {
     return answer(200, { received: true, handled: false, reason: "unsupported_event" });
   }
-  const paymentId = (event.data?.object as { id?: unknown } | undefined)?.id;
+  const paymentId = paymentIdOf(event.data?.object);
   if (!isValidPaymentId(paymentId)) return answer(400, { error: "Malformed payload" });
 
   // Any failure below answers 503 without marking the event, so Stripe sends
@@ -71,6 +83,12 @@ async function handle(request: Request, log: RequestLog): Promise<Response> {
     // the guarded transition, not this.
     if (await isWebhookEventProcessed(event.id)) {
       return answer(200, { received: true, handled: true, reason: "duplicate" });
+    }
+
+    // Books of another installation must not get this payment.
+    if (!(await installationMatches())) {
+      log.set({ reason: "installation_mismatch" });
+      return answer(503, { error: "Not configured for this account" });
     }
 
     const outcome = await reconcilePaymentById(paymentId);
@@ -90,9 +108,9 @@ async function handle(request: Request, log: RequestLog): Promise<Response> {
         return answer(503, { error: "Temporarily unavailable" });
 
       case "not_final":
-        // A declined card: the buyer may try another one until the hold ends.
-        // Not marked as handled, nothing was decided.
-        if (event.type === "payment_intent.payment_failed") {
+        // For example a declined card: the buyer may try another one until the
+        // hold ends. Not marked as handled, nothing was decided.
+        if (event.type !== "payment_intent.succeeded" && event.type !== "payment_intent.canceled") {
           return answer(200, { received: true, handled: false, reason: "still_open" });
         }
         return answer(503, { received: true, handled: false, reason: "not_final" });

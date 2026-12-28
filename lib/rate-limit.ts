@@ -11,6 +11,8 @@
 //                   working), per guest, per client address, and overall —
 //                   the overall hourly and daily caps are the demo's usage
 //                   bound, and they also bound sandbox provider calls.
+//   refunds         every request to return tickets, per guest, per client
+//                   address, and overall.
 //   status checks   the confirmation page's status refresh (each one reads
 //                   the provider), per guest and overall.
 // Webhooks are never limited: they are authenticated provider deliveries.
@@ -117,6 +119,21 @@ export function limitNewBooking(request: Request, ownerHash: string): Promise<Li
     { bucket: client, subject: clientKey(request) },
     { bucket: all, subject: "all" },
     { bucket: day, subject: "all" },
+  ]);
+}
+
+const REFUND_BUCKETS: Bucket[] = [
+  { name: "refund_guest", limit: 20, windowSeconds: 600 },
+  { name: "refund_client", limit: 40, windowSeconds: 3600 },
+  { name: "refund_all", limit: 600, windowSeconds: 3600 },
+];
+
+// Every refund request talks to Stripe, retries included.
+export function limitRefund(request: Request, ownerHash: string): Promise<LimitResult> {
+  return consume([
+    { bucket: REFUND_BUCKETS[0], subject: ownerHash },
+    { bucket: REFUND_BUCKETS[1], subject: clientKey(request) },
+    { bucket: REFUND_BUCKETS[2], subject: "all" },
   ]);
 }
 

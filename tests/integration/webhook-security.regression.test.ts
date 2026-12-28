@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHmac, randomUUID } from "node:crypto";
 import { POST as webhook } from "@/app/api/webhooks/stripe/route";
 import { closeDb } from "@/lib/db";
+import { forgetInstallation, installationMatches } from "@/lib/installation";
+import { openPaymentOrder, savePaymentId } from "@/lib/payment-orders";
 import { attachPaymentId, getReconciliationFlag, reserveAndCreateOrder, updateOrderStatus } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { readBoundedBody } from "@/lib/webhook-security";
 import { getFake } from "../setup/integration";
+import { accountTotals, bookedMovements } from "../helpers/books";
 import { failRedisCommand } from "../helpers/faults";
 import { createOwnedOrder } from "../helpers/guest";
 import { makeOrder } from "../helpers/orders";
@@ -299,11 +302,29 @@ describe("[regression] webhook payload validation (after authentication)", () =>
   it("acknowledges a signed message of another kind with 200 and no mutation", async () => {
     const { orderId, paymentId } = await createOwnedOrder();
     getFake().pay(paymentId);
-    const res = await webhook(signedEvent({ paymentId, type: "charge.refunded" }));
-    expect(res.status).toBe(200);
-    expect((await res.json()).reason).toBe("unsupported_event");
+    const calls = getFake().calls.length;
+    for (const type of ["charge.dispute.created", "payout.paid", "payment_intent.created"]) {
+      const res = await webhook(signedEvent({ paymentId, type }));
+      expect(res.status).toBe(200);
+      expect((await res.json()).reason).toBe("unsupported_event");
+    }
+    expect(getFake().calls).toHaveLength(calls);
     expect(await statusOf(orderId)).toBe("pending");
+    expect(await bookedMovements()).toEqual([]);
   });
+
+  it.each(["charge.updated", "charge.refunded", "refund.created", "refund.updated", "refund.failed"])(
+    "takes %s as a reason to look at its payment, and refuses one that names none",
+    async (type) => {
+      const { orderId, paymentId } = await createOwnedOrder();
+      getFake().pay(paymentId);
+      const about = (object: unknown) => signedRaw(JSON.stringify({ id: `evt_${randomUUID()}`, type, livemode: false, data: { object } }));
+      expect((await webhook(about({ id: "x_1", object: type.split(".")[0], payment_intent: null }))).status).toBe(400);
+      expect(await statusOf(orderId)).toBe("pending");
+      expect((await webhook(about({ id: "x_1", object: type.split(".")[0], payment_intent: paymentId }))).status).toBe(200);
+      expect(await statusOf(orderId)).toBe("succeeded");
+    }
+  );
 });
 
 describe("[regression] payment-to-order binding", () => {
@@ -372,6 +393,7 @@ describe("[regression] payment-to-order binding", () => {
   it("answers 422 to a payment that names no order, or nothing like one, and to one Stripe doesn't know", async () => {
     getFake().seedPayment({ id: "pi_none", amount: 11000, status: "succeeded" });
     getFake().seedPayment({ id: "pi_odd", orderId: "*", amount: 11000, status: "succeeded" });
+    expect(await installationMatches()).toBe(true); // the first message would claim the database
     const before = await snapshotRedis(r);
     for (const paymentId of ["pi_none", "pi_odd", "pi_not_there"]) {
       expect((await webhook(signedEvent({ paymentId }))).status).toBe(422);
@@ -382,6 +404,7 @@ describe("[regression] payment-to-order binding", () => {
   it("returns a retryable 503 for an early message before the payment id is attached", async () => {
     const order = makeOrder();
     expect(await reserveAndCreateOrder(order, 10)).toBe("created");
+    expect(await openPaymentOrder(order)).toBe("open");
     getFake().seedPayment({ id: "pi_early", orderId: order.id, amount: 11000, status: "succeeded" });
     const early = { id: "evt_early", paymentId: "pi_early" };
 
@@ -391,11 +414,85 @@ describe("[regression] payment-to-order binding", () => {
     expect(await statusOf(order.id)).toBe("pending"); // no mutation
     expect(await marked("evt_early")).toBe(false);
     expect(await getReconciliationFlag(order.id)).toBeNull();
+    expect(await bookedMovements()).toEqual([]);
 
     // The same message works once the id is there.
+    expect(await savePaymentId(order.id, "pi_early")).toBe("saved");
     expect(await attachPaymentId(order.id, "pi_early")).toBe("ok");
     expect((await webhook(signedEvent(early))).status).toBe(200);
     expect(await statusOf(order.id)).toBe("succeeded");
+    expect(await accountTotals()).toMatchObject({ sales: -11000, owed_to_buyers: 0 });
+  });
+
+  it("gives no ticket for a payment that only Redis knows: booked as owed to the buyer, and flagged", async () => {
+    const order = makeOrder();
+    await reserveAndCreateOrder(order, 10);
+    await openPaymentOrder(order);
+    getFake().seedPayment({ id: "pi_only_redis", orderId: order.id, amount: 11000, status: "succeeded" });
+    expect(await attachPaymentId(order.id, "pi_only_redis")).toBe("ok");
+    const before = await counter();
+
+    const res = await webhook(signedEvent({ paymentId: "pi_only_redis" }));
+
+    expect(await res.json()).toMatchObject({ handled: false, reason: "unmatched_money" });
+    expect(await statusOf(order.id)).toBe("pending");
+    expect(await counter()).toBe(before);
+    expect(await accountTotals()).toMatchObject({ sales: 0, owed_to_buyers: -11000 });
+    expect((await getReconciliationFlag(order.id))?.reason).toBe("money_without_order_not_this_orders_payment");
+  });
+});
+
+describe("money the books refuse", () => {
+  it("in another currency: no ticket, seats kept, flagged, and Stripe keeps sending it", async () => {
+    const { orderId, paymentId } = await createOwnedOrder(undefined, 2);
+    const before = await counter();
+    getFake().pay(paymentId);
+    const movement = getFake().allMovements()[0];
+    movement.currency = "eur";
+    for (let i = 0; i < 2; i++) {
+      expect((await webhook(signedEvent({ id: "evt_eur", paymentId }))).status).toBe(503);
+    }
+    expect(await marked("evt_eur")).toBe(false);
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(before);
+    expect(await bookedMovements()).toEqual([]);
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("money_not_bookable");
+    expect(await r.zscore("reconcile_needed", orderId)).not.toBeNull();
+
+    movement.currency = "usd";
+    expect((await webhook(signedEvent({ id: "evt_eur", paymentId }))).status).toBe(200);
+    expect(await statusOf(orderId)).toBe("succeeded");
+  });
+
+  it("for an order we don't have: flagged too, and not acknowledged", async () => {
+    const orderId = randomUUID();
+    getFake().seedPayment({ id: "pi_orphan", orderId, amount: 11000, status: "succeeded" });
+    getFake().allMovements()[0].currency = "eur";
+    expect((await webhook(signedEvent({ paymentId: "pi_orphan" }))).status).toBe(503);
+    expect((await getReconciliationFlag(orderId))?.reason).toMatch(/^money_/);
+    expect(await bookedMovements()).toEqual([]);
+  });
+});
+
+describe("a database that belongs to another installation", () => {
+  it.each<[string, () => void, () => void]>([
+    ["another Stripe account's key", () => (getFake().accountId = "acct_other"), () => (getFake().accountId = "acct_fake")],
+    ["an account Stripe can't show", () => (getFake().accountReturns500 = true), () => (getFake().accountReturns500 = false)],
+  ])("with %s, a message is neither booked nor marked, and works once that is right", async (_, breakIt, repair) => {
+    const { orderId, paymentId } = await createOwnedOrder();
+    getFake().pay(paymentId);
+    forgetInstallation();
+    breakIt();
+    const before = await snapshotRedis(r);
+    const reads = paymentReads();
+    expect((await webhook(signedEvent({ id: "evt_other", paymentId }))).status).toBe(503);
+    expect(await snapshotRedis(r)).toBe(before);
+    expect(await bookedMovements()).toEqual([]);
+    expect(paymentReads()).toBe(reads);
+
+    repair();
+    expect((await webhook(signedEvent({ id: "evt_other", paymentId }))).status).toBe(200);
+    expect(await statusOf(orderId)).toBe("succeeded");
   });
 });
 

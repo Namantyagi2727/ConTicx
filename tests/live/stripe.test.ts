@@ -13,9 +13,11 @@ import {
   createPayment,
   findPaymentForOrder,
   isTestSecretKey,
+  listRefunds,
   retrievePayment,
+  sendRefund,
   stripe,
-  stripeAccountId,
+  stripeAccount,
 } from "@/lib/stripe";
 
 const AMOUNT = 4950;
@@ -46,8 +48,10 @@ beforeAll(() => {
 });
 
 describe("Stripe's test mode behaves as the app expects", () => {
-  it("knows the account behind the key", async () => {
-    expect(await stripeAccountId()).toMatch(/^acct_/);
+  it("knows the account behind the key, and it settles in dollars", async () => {
+    const account = await stripeAccount();
+    expect(account.id).toMatch(/^acct_/);
+    expect(account.currency).toBe("USD");
   });
 
   it("returns the same payment for the same repeat key", async () => {
@@ -84,14 +88,10 @@ describe("Stripe's test mode behaves as the app expects", () => {
   it("has the fee record as soon as the payment succeeded", async () => {
     const { payment } = await newPayment();
     expect((await pay(payment.id, "pm_card_visa")).status).toBe("succeeded");
-    const full = await stripe().paymentIntents.retrieve(payment.id, {
-      expand: ["latest_charge.balance_transaction"],
-    });
-    const charge = full.latest_charge;
-    if (!charge || typeof charge === "string") throw new Error("charge missing");
-    const movement = charge.balance_transaction;
-    if (!movement || typeof movement === "string") throw new Error("fee record missing right after payment");
-    expect(movement).toMatchObject({ amount: AMOUNT, currency: "usd" });
+    const read = await retrievePayment(payment.id);
+    const movement = read.ok ? read.payment.movement : null;
+    if (!movement) throw new Error("fee record missing right after payment");
+    expect(movement).toMatchObject({ amount: AMOUNT, currency: "USD" });
     expect(movement.fee).toBeGreaterThan(0);
     expect(movement.net).toBe(AMOUNT - movement.fee);
   });
@@ -122,5 +122,39 @@ describe("Stripe's test mode behaves as the app expects", () => {
 
   it("answers not_found for a payment that doesn't exist", async () => {
     expect(await retrievePayment("pi_doesnotexist000000000000")).toEqual({ ok: false, category: "not_found" });
+  });
+
+  it("refunds once for the same repeat key, and shows the money leaving at once", async () => {
+    const { orderId, payment } = await newPayment();
+    await pay(payment.id, "pm_card_visa");
+    const request = { id: randomUUID(), orderId, paymentId: payment.id, amountCents: 2000 };
+    expect(await sendRefund(request)).toEqual({ kind: "sent" });
+    expect(await sendRefund(request)).toEqual({ kind: "sent" });
+
+    const refunds = await listRefunds(payment.id);
+    expect(refunds).toHaveLength(1);
+    // Fails if refunds wait for available balance in this account. Then pay
+    // with pm_card_bypassPending first, and tell the maintainers.
+    expect(refunds![0]).toMatchObject({
+      requestId: request.id,
+      amount: 2000,
+      status: "succeeded",
+      movement: { amount: -2000, currency: "USD" },
+    });
+    expect(refunds![0].movement!.net).toBe(-2000 - refunds![0].movement!.fee);
+    const read = await retrievePayment(payment.id);
+    expect(read.ok && read.payment.refundedCents).toBe(2000);
+  });
+
+  it("refuses to give back more than was paid, and says so clearly when nothing is left", async () => {
+    const { orderId, payment } = await newPayment();
+    await pay(payment.id, "pm_card_visa");
+    const all = { id: randomUUID(), orderId, paymentId: payment.id, amountCents: AMOUNT };
+    expect(await sendRefund(all)).toEqual({ kind: "sent" });
+    expect(await sendRefund({ ...all, id: randomUUID() })).toEqual({
+      kind: "no",
+      code: "charge_already_refunded",
+    });
+    expect(await listRefunds(payment.id)).toHaveLength(1);
   });
 });

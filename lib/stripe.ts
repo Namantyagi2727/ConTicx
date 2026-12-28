@@ -66,6 +66,38 @@ export function stripe(): Stripe {
   return client;
 }
 
+// One change to our Stripe balance. Its id and its numbers go into the books
+// as they are (db/002_ledger.sql).
+export interface Movement {
+  id: string;
+  amount: number; // cents, negative when money leaves
+  fee: number;
+  net: number;
+  currency: string;
+  created: number; // Stripe's own time, in seconds
+}
+
+const MOVEMENT_ID_RE = /^txn_[A-Za-z0-9_]{1,120}$/;
+
+function toMovement(raw: unknown): Movement | null {
+  const m = raw as Partial<Movement> | null | undefined;
+  if (
+    !m ||
+    typeof m !== "object" ||
+    typeof m.id !== "string" ||
+    !MOVEMENT_ID_RE.test(m.id) ||
+    !Number.isSafeInteger(m.amount) ||
+    !Number.isSafeInteger(m.fee) ||
+    !Number.isSafeInteger(m.net) ||
+    !Number.isSafeInteger(m.created) ||
+    typeof m.currency !== "string"
+  ) {
+    return null;
+  }
+  const { id, amount, fee, net, created } = m as Movement;
+  return { id, amount, fee, net, created, currency: m.currency.toUpperCase() };
+}
+
 // The few payment fields this app relies on.
 export interface ProviderPayment {
   id: string;
@@ -77,6 +109,12 @@ export interface ProviderPayment {
   // Only ever forwarded to the order's owner, and only once the payment id is
   // saved (lib/booking.ts). Never logged.
   clientSecret: string | null;
+  // The balance movement of the paid charge. Null while unpaid, and for a
+  // moment after paying if Stripe is late with it. Only on a payment read with
+  // retrievePayment.
+  movement: Movement | null;
+  // How much of it Stripe shows as refunded.
+  refundedCents: number;
 }
 
 const PAYMENT_ID_RE = /^pi_[A-Za-z0-9_]{1,120}$/;
@@ -95,6 +133,7 @@ function toPayment(raw: Stripe.PaymentIntent): ProviderPayment | null {
     return null;
   }
   const orderId = raw.metadata?.order_id;
+  const charge = typeof raw.latest_charge === "object" ? raw.latest_charge : null;
   return {
     id: raw.id,
     status: raw.status,
@@ -103,6 +142,8 @@ function toPayment(raw: Stripe.PaymentIntent): ProviderPayment | null {
     orderId: typeof orderId === "string" && orderId !== "" ? orderId : null,
     livemode: raw.livemode !== false,
     clientSecret: typeof raw.client_secret === "string" ? raw.client_secret : null,
+    movement: toMovement(charge?.balance_transaction),
+    refundedCents: charge?.amount_refunded ?? 0,
   };
 }
 
@@ -122,7 +163,11 @@ export async function retrievePayment(
 ): Promise<RetrievePaymentResult> {
   try {
     const payment = toPayment(
-      await stripe().paymentIntents.retrieve(paymentId, {}, { timeout: timeoutFor(options) })
+      await stripe().paymentIntents.retrieve(
+        paymentId,
+        { expand: ["latest_charge.balance_transaction"] },
+        { timeout: timeoutFor(options) }
+      )
     );
     return payment ? { ok: true, payment } : { ok: false, category: "transient" };
   } catch (err) {
@@ -235,8 +280,102 @@ export async function cancelPayment(
   }
 }
 
+export interface ProviderRefund {
+  id: string;
+  status: string;
+  amount: number;
+  // Our refund request, if we started it.
+  requestId: string | null;
+  movement: Movement | null;
+  // The money coming back, when the refund failed after it had left.
+  failureMovement: Movement | null;
+}
+
+const REFUND_ID_RE = /^(re|pyr)_[A-Za-z0-9_]{1,120}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// Every refund of a payment, oldest first. Null when Stripe did not answer or
+// sent something we can't read: never a shorter list.
+export async function listRefunds(
+  paymentId: string,
+  options?: ProviderRequestOptions
+): Promise<ProviderRefund[] | null> {
+  const refunds: ProviderRefund[] = [];
+  let startingAfter: string | undefined;
+  try {
+    for (;;) {
+      const page = await stripe().refunds.list(
+        {
+          payment_intent: paymentId,
+          limit: 100,
+          expand: ["data.balance_transaction", "data.failure_balance_transaction"],
+          ...(startingAfter ? { starting_after: startingAfter } : {}),
+        },
+        { timeout: timeoutFor(options) }
+      );
+      for (const raw of page.data) {
+        if (!REFUND_ID_RE.test(raw.id) || typeof raw.amount !== "number") return null;
+        const movement = toMovement(raw.balance_transaction);
+        const failureMovement = toMovement(raw.failure_balance_transaction);
+        // A movement that is there but unreadable must not look like none.
+        if ((raw.balance_transaction && !movement) || (raw.failure_balance_transaction && !failureMovement)) {
+          return null;
+        }
+        const requestId = raw.metadata?.refund_request_id;
+        refunds.push({
+          id: raw.id,
+          status: raw.status ?? "unknown",
+          amount: raw.amount,
+          requestId: requestId && UUID_RE.test(requestId) ? requestId : null,
+          movement,
+          failureMovement,
+        });
+      }
+      if (!page.has_more || page.data.length === 0) return refunds.reverse();
+      startingAfter = page.data[page.data.length - 1].id;
+    }
+  } catch {
+    return null;
+  }
+}
+
+// sent    Stripe has it (whatever its status).
+// no      a clear refusal: this payment can't be refunded.
+// unsure  anything else. The list of refunds decides, not this answer.
+export type SendRefundResult = { kind: "sent" } | { kind: "no"; code: string } | { kind: "unsure" };
+
+const REFUND_REFUSALS = new Set(["charge_already_refunded", "charge_disputed", "refund_disputed_payment"]);
+
+export async function sendRefund(request: {
+  id: string;
+  orderId: string;
+  paymentId: string;
+  amountCents: number;
+}): Promise<SendRefundResult> {
+  try {
+    await stripe().refunds.create(
+      {
+        payment_intent: request.paymentId,
+        amount: request.amountCents,
+        metadata: { refund_request_id: request.id, order_id: request.orderId },
+      },
+      { idempotencyKey: `conticx-refund-${request.id}`, timeout: timeoutFor() }
+    );
+    return { kind: "sent" };
+  } catch (err) {
+    const code = err instanceof Stripe.errors.StripeError ? err.code : undefined;
+    const status = httpStatus(err);
+    if (status !== null && status >= 400 && status < 500 && code && REFUND_REFUSALS.has(code)) {
+      return { kind: "no", code };
+    }
+    return { kind: "unsure" };
+  }
+}
+
 // The account behind the secret key. Throws when Stripe does not answer.
-export async function stripeAccountId(options?: ProviderRequestOptions): Promise<string> {
+export async function stripeAccount(
+  options?: ProviderRequestOptions
+): Promise<{ id: string; currency: string | null }> {
   const account = await stripe().accounts.retrieveCurrent({}, { timeout: timeoutFor(options) });
-  return account.id;
+  return { id: account.id, currency: account.default_currency?.toUpperCase() ?? null };
 }

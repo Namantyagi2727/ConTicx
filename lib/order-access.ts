@@ -7,6 +7,7 @@
 // an order id exists.
 
 import { NextResponse } from "next/server";
+import { readBoundedBody } from "./webhook-security";
 import { logEvent } from "./log";
 import { authenticateGuest, ownsOrder, type GuestIdentity } from "./guest-session";
 import type { OriginCheck } from "./app-origin";
@@ -25,6 +26,20 @@ export function isValidOrderId(id: unknown): id is string {
 // They are scoped to the guest server-side and grant no access by themselves.
 export function isValidAttemptId(id: unknown): id is string {
   return typeof id === "string" && ORDER_ID_RE.test(id);
+}
+
+// A browser's JSON body, read up to a small limit. Null when it is too large,
+// not JSON, or not an object.
+const MAX_JSON_BYTES = 4 * 1024;
+
+export async function readSmallJson(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const raw = await readBoundedBody(request, MAX_JSON_BYTES);
+    const body: unknown = raw === null ? null : JSON.parse(raw.toString("utf8"));
+    return typeof body === "object" && body !== null ? (body as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 // Guest-specific responses must never be stored by a browser or shared cache.
@@ -67,6 +82,7 @@ export function toOrderView(order: Order): OrderView {
     amountCents: order.amountCents,
     currency: order.currency,
     status: order.status,
+    ticketsReturned: order.ticketsReturned ?? 0,
     holdExpiresAt: order.holdExpiresAt,
     createdAt: order.createdAt,
   };
