@@ -14,24 +14,33 @@
 npm run lint
 npm run typecheck          # next typegen && tsc --noEmit (includes tests)
 npm run test:unit          # no Docker needed
-npm run test:integration   # Docker services required
-npm test                   # both
+npm run test:integration   # needs Docker
+npm test                   # both, needs Docker
 npm run build
 ```
 
 `typecheck` runs `next typegen` first because the route types are generated,
 not committed.
 
+`npm test` ([`scripts/run-tests.ts`](../scripts/run-tests.ts)) starts four sets
+of containers with ports of their own, spreads the integration files over them,
+runs the sets side by side, and removes them again. At the end it checks that
+every test file on disk really ran. `CONTICX_TEST_SETS` changes the number of
+sets.
+
+To run single files, start the containers once and name the files:
+
 ```bash
 docker compose -f docker-compose.test.yml up -d --wait
-npm test
+npm test -- refunds break-it
 docker compose -f docker-compose.test.yml down
 ```
 
 ## Local services
 
 `docker-compose.test.yml` runs throwaway containers, pinned by digest, bound
-to `127.0.0.1`, with nothing kept after they stop:
+to `127.0.0.1`, with nothing kept after they stop. These are the ports of the
+set you start by hand. The sets of `npm test` add 100, 200, 300 and 400:
 
 | Service | Port | What it is |
 | --- | --- | --- |

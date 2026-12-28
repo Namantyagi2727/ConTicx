@@ -262,12 +262,13 @@ Leave `CONTICX_MODE` unset. No other variables are needed.
 npm run lint
 npm run typecheck          # next typegen && tsc --noEmit
 npm run test:unit          # no Docker needed
-npm test                   # unit + integration (Docker services required)
+npm test                   # unit + integration, starts its own containers
 npm run build
 npm run test:stripe        # 11 checks against real test mode: use another sandbox
 ```
 
-885 tests in 45 files (192 unit, 693 integration).
+885 tests in 45 files (192 unit, 693 integration), saved in
+[`docs/results.md`](docs/results.md).
 They check stored data and the requests made to a stand-in for Stripe. What they
 cover and don't prove is in [`docs/testing.md`](docs/testing.md).
 
@@ -316,4 +317,5 @@ in [`vercel.json`](vercel.json), so merging does not change it.
   unresolved orders and refunds.
 - [`docs/deploy-prerequisites.md`](docs/deploy-prerequisites.md): what must be
   true before a deployment.
+- [`docs/results.md`](docs/results.md): the saved results behind the numbers here.
 - [`docs/walkthrough.md`](docs/walkthrough.md): recording script.
