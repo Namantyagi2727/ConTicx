@@ -1,97 +1,104 @@
-# Operating the public sandbox demo
+# Operations
 
-The public demo at <https://conticx.vercel.app> runs in full mode against the
-Hyperswitch **sandbox**. This page is the short operator procedure for keeping
-it usable. Nothing here involves live payments.
+How to run this version and deal with orders that need a person. Stripe test
+mode only. The hosted demo at <https://conticx.vercel.app> still runs the
+previous version, so none of this applies to it yet.
 
-## Settings (Vercel project `con_ticx`, Production)
+## Settings
 
-| Variable | Value |
-| --- | --- |
-| `CONTICX_MODE` | `full` |
-| `APP_ORIGIN` | `https://conticx.vercel.app` |
-| `CONTICX_REDIS_PREFIX` | the demo's key namespace, e.g. `sandbox1` |
-| `HYPERSWITCH_BASE_URL` | `https://sandbox.hyperswitch.io` |
-| `HYPERSWITCH_API_KEY` / `NEXT_PUBLIC_HYPERSWITCH_PUBLISHABLE_KEY` | sandbox keys (`snd_…` / `pk_snd_…`) |
-| `HYPERSWITCH_MERCHANT_ID` | the sandbox merchant id, so every reconciliation checks it |
-| `HYPERSWITCH_WEBHOOK_SECRET` | the business profile's `payment_response_hash_key` |
-| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | the Redis database |
-| `CONTICX_DEMO_BOOKINGS_PER_HOUR` | optional; overall hourly booking cap (default 60, daily cap 5×) |
+The variables are listed in [`.env.example`](../.env.example) and in the
+README. A deployment needs `CONTICX_MODE=full`, `APP_ORIGIN`, the two Stripe
+test keys, `STRIPE_WEBHOOK_SECRET`, `DATABASE_URL` (app login), the Upstash
+pair, and `CONTICX_REDIS_PREFIX` if the Redis database holds anything else.
+Don't set `STRIPE_API_BASE` or give the app `DATABASE_ADMIN_URL`.
 
-- Full mode **refuses to run** (booking routes answer `503
-  payments_unavailable`) unless the provider settings are a sandbox: the
-  `https://sandbox.hyperswitch.io` host with `snd_` / `pk_snd_` keys. Live
-  keys therefore can't take a payment.
-- The Hyperswitch business profile's webhook URL is
-  `https://conticx.vercel.app/api/webhooks/hyperswitch`. Webhooks are
-  authenticated with the hash key and are never rate limited.
-- On this profile **manual retry is off**, so a declined (`failed`) payment
-  can't be confirmed again; the app reads that setting from the provider and
-  only then releases the seat. Turning manual retry on makes failed payments
-  stay held (and flagged) instead.
-- Automatic Git deployments are disabled (`vercel.json`); deployments are
-  manual (see [`deploy-prerequisites.md`](deploy-prerequisites.md)).
+- Booking routes answer `503 payments_unavailable` unless both Stripe keys are
+  test keys and `DATABASE_URL` is set.
+- A live key anywhere in the environment stops the build and the server.
 
-## The operator report
+## Database
 
-`scripts/demo-ops.ts` prints, for the demo's namespace only:
+1. Apply the tables as the owner. Each file in `db/` runs once:
 
-- order counts by status;
-- pending holds, with time to (or since) expiry;
-- orders flagged for reconciliation, with their reason and current status;
-- remaining inventory per tier;
-- the overall usage counters for the current window.
+   ```bash
+   DATABASE_ADMIN_URL=postgres://... npx tsx scripts/migrate.ts
+   ```
 
-It is **read-only**, reads nothing outside the namespace, and does not load
-`.env.local` — pass the deployment's settings explicitly:
+2. Once, create the app's login as a member of `conticx_app`:
+
+   ```sql
+   create role conticx_web login password '...' in role conticx_app;
+   ```
+
+3. Use that login in `DATABASE_URL`.
+
+The first new booking ties the database to one Redis namespace and one Stripe
+account. A server with a different pair takes no new bookings.
+
+## Webhook
+
+In the Stripe dashboard (test mode), add an endpoint at
+`https://<your host>/api/webhooks/stripe` for `payment_intent.succeeded`,
+`payment_intent.canceled` and `payment_intent.payment_failed`. Put its signing
+secret in `STRIPE_WEBHOOK_SECRET`. Messages are never rate limited.
+
+## Operator report
+
+`scripts/demo-ops.ts` prints, for one namespace: order counts by status,
+pending holds, flagged orders with reasons, seats left per tier, and the
+overall usage counters. It is read-only and does not read `.env.local`.
 
 ```bash
-CONTICX_REDIS_PREFIX=sandbox1 \
+CONTICX_REDIS_PREFIX=<namespace> \
 UPSTASH_REDIS_REST_URL=... UPSTASH_REDIS_REST_TOKEN=... \
 npx tsx scripts/demo-ops.ts
 ```
 
+It needs `CONTICX_REDIS_PREFIX` to be set.
+
 ## Unresolved orders
 
-- **Expired holds** need no action. Any later request runs the bounded expiry
-  pass: the app cancels the sandbox payment and releases the seats only on an
-  authoritative `cancelled`, `expired`, or final `failed` status.
-- **Flagged orders** (`reconcile_needed`) are the genuinely uncertain cases —
-  for example a payment whose status could not be read, or a failed payment
-  whose profile allows retry. They keep their seats on purpose. A later
-  webhook or status refresh resolves them. To re-check them now with the
-  provider (the same policy, never a timeout-based release), add `--recheck`
-  and the sandbox provider settings:
+- **Expired holds** need nothing. A later request settles them: with no saved
+  payment the order is closed and the seats freed. With a payment, the app
+  cancels it, reads it again, and frees the seats only if it is `canceled`. If
+  Stripe or Postgres does not answer, the seats stay held.
+- **Flagged orders** keep their seats if still pending. A later message or
+  status check may settle them. To check the pending ones with a payment now:
 
   ```bash
-  CONTICX_REDIS_PREFIX=sandbox1 UPSTASH_REDIS_REST_URL=... UPSTASH_REDIS_REST_TOKEN=... \
-  HYPERSWITCH_BASE_URL=https://sandbox.hyperswitch.io HYPERSWITCH_API_KEY=... \
-  NEXT_PUBLIC_HYPERSWITCH_PUBLISHABLE_KEY=... \
+  CONTICX_REDIS_PREFIX=<namespace> \
+  UPSTASH_REDIS_REST_URL=... UPSTASH_REDIS_REST_TOKEN=... \
+  STRIPE_SECRET_KEY=... NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=... \
+  DATABASE_URL=... \
   npx tsx scripts/demo-ops.ts --recheck
   ```
 
-  The flag record stays as history after an order resolves; the report shows
-  its current status next to it.
-- Never edit counters or delete orders by hand while payments may be in
+- **`money_without_order_...`** means Stripe took a payment that no order can
+  accept. The app logs `payment.unmatched_money`. Find the payment in the
+  Stripe dashboard by its `order_id` metadata. If no other deployment uses the
+  same Stripe sandbox, refund it there. Give every deployment its own sandbox:
+  otherwise each one flags the other's sales.
+- **`conflict_...`** means Stripe's answer disagrees with an order that already
+  ended. Compare the two by hand.
+- A flag stays after its order is settled. The report shows the current status
+  next to it.
+- The app does not notice refunds made in the dashboard. A ticket stays valid.
+- Don't edit counters or delete orders by hand while payments may be in
   flight.
 
-## Fresh demo data
+## Starting with fresh data
 
-Seats bought in the demo stay sold. To start again with full inventory,
-**switch to a new namespace** instead of deleting anything:
+Sold seats stay sold. To start again, use a **new Redis namespace and a new,
+migrated database together**. One without the other is refused at the next booking. Check the
+report first for pending holds and flagged orders.
 
-1. Run the report and check there are **no pending holds** and no flagged
-   orders that are still `pending` (re-check them first if needed).
-2. Set `CONTICX_REDIS_PREFIX` to a new value (e.g. `sandbox2`) for
-   Production and redeploy the same release.
-3. The old namespace is left untouched; earlier guests' tickets in it are no
-   longer listed.
+If the report or booking says a seat counter is missing for a tier that
+Postgres knows, booking for that tier stops. Redis data was lost and a person
+has to decide what was sold.
 
 ## Usage limits
 
-New guest sessions (per client address and overall), new bookings (per
-guest, per client address, overall hourly and daily), and status refreshes
-(per guest and overall) are bounded; refused requests get `429
-rate_limited` with `Retry-After` and charge nothing. Retries of an existing
-booking attempt are never limited. Raise the overall cap with
-`CONTICX_DEMO_BOOKINGS_PER_HOUR` if the demo is legitimately busy.
+New guest sessions, new bookings and status checks are limited. A refused
+request gets `429 rate_limited` with `Retry-After`. Retries of an existing
+booking are not limited. Raise the overall cap with
+`CONTICX_DEMO_BOOKINGS_PER_HOUR`.

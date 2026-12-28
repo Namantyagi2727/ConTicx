@@ -1,150 +1,133 @@
 # ConTicx
 
-ConTicx is a concert-ticket booking app built with Next.js, Upstash Redis, and
-[Hyperswitch](https://hyperswitch.io)'s Unified Checkout. You browse three
-fictional Brooklyn shows, pick a GA or VIP tier, get a ten-minute seat hold
-at checkout, pay in the Hyperswitch widget, and receive a QR-code ticket you
-can add to your calendar.
+ConTicx is a concert-ticket booking app built with Next.js, Upstash Redis,
+Postgres and Stripe in **test mode**. You browse three fictional Brooklyn
+shows, pick a GA or VIP tier, get a ten-minute seat hold, pay with a Stripe
+test card, and get a QR-code ticket you can add to your calendar.
 
-It is a portfolio project. The interesting part is not the UI but the
-booking and payment correctness work underneath it: atomic inventory,
-authenticated webhooks, guest ownership without accounts, idempotent booking
-attempts, and conservative handling of uncertain payment outcomes. **It is
-not production software**, and the limits of what has been verified are
-listed below.
+It is a portfolio project. The interesting part is the booking and payment
+work underneath: seats that can't be oversold, signed Stripe messages, guest
+ownership without accounts, retries that don't book twice, and careful
+handling of payments whose outcome is not known. **It is not production
+software.** It takes no real money.
 
 ## Demo
 
-There are two ways to see it.
+**The live demo at <https://conticx.vercel.app> still runs the previous
+version of this app, with a different payment provider.** It does not match
+the code described here.
 
-**1. Public sandbox demo: <https://conticx.vercel.app>.** The full booking
-flow, live, against the real **Hyperswitch sandbox** — no real money moves,
-and the shows and tickets are fictional. Pick a show and tier, press **Get
-tickets**, and pay in the Hyperswitch widget with a sandbox test card:
+To see this version, run it locally. The checkout harness runs the real app
+against a local Redis, with a stand-in for Stripe and a clearly labelled stub
+(`TEST PAYMENT FORM (STUB)`) instead of the card form. See
+[Run the demo locally](#run-the-demo-locally). Payments in that mode are
+simulated. They show the app's own behaviour, not that it works with Stripe.
 
-| Card | Result |
-| --- | --- |
-| `4242 4242 4242 4242` | payment succeeds — you get a ticket |
-| `4000 0000 0000 0002` | payment is declined — nothing is charged, the seat is released |
-
-Any future expiry and any 3-digit CVC work (the provider's published test
-cards for its dummy test connector). Don't enter a real card. The ticket
-then shows on the confirmation page and in **My Tickets** in the same
-browser, with an **Add to calendar** download. The demo has modest usage
-limits; if it says it is busy, try again a few minutes later. See
-[Release and hosting status](#release-and-hosting-status).
-
-**2. Full booking flow — locally, with a simulated payment provider.** The
-checkout harness runs the real app against a local Redis and an in-process
-fake Hyperswitch, with the payment widget replaced by a clearly labelled stub
-(`TEST PAYMENT WIDGET (STUB)`). You can book, "pay", watch the confirmation
-page resolve, see the ticket in My Tickets, and download the calendar file —
-in about two minutes. See [Run the full demo locally](#run-the-full-demo-locally).
-**Payments in this mode are simulated**; it proves the app's own behaviour,
-not compatibility with real Hyperswitch.
-
-A step-by-step walkthrough script is in [`docs/walkthrough.md`](docs/walkthrough.md).
+A recording script is in [`docs/walkthrough.md`](docs/walkthrough.md).
 
 ## Screenshots
 
-| Event page (full mode) | Checkout (simulated widget) | Ticket |
-| --- | --- | --- |
-| ![Event page](docs/screenshots/event-desktop.jpg) | ![Checkout](docs/screenshots/checkout-desktop.jpg) | ![Ticket](docs/screenshots/ticket-desktop.jpg) |
+| Event page (full mode) | Ticket |
+| --- | --- |
+| ![Event page](docs/screenshots/event-desktop.jpg) | ![Ticket](docs/screenshots/ticket-desktop.jpg) |
 
-| Browse-only demo — home | Browse-only demo — event (mobile) | Ticket (mobile) | My Tickets (mobile) |
+| Browse-only home | Browse-only event (mobile) | Ticket (mobile) | My Tickets (mobile) |
 | --- | --- | --- | --- |
 | ![Browse-only home](docs/screenshots/browse-home-desktop.jpg) | ![Browse-only event](docs/screenshots/browse-event-mobile.jpg) | ![Ticket mobile](docs/screenshots/ticket-mobile.jpg) | ![My Tickets](docs/screenshots/my-tickets-mobile.jpg) |
-
-Full-mode screenshots come from the local checkout harness (simulated
-provider). Browse-only screenshots come from a production build running with
-no environment variables at all.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   subgraph browser["Browser"]
-    pages["Next.js pages<br/>event · checkout · ticket · My Tickets"]
-    widget["Hyperswitch<br/>Unified Checkout widget"]
+    pages["Next.js pages<br/>event, checkout, ticket, My Tickets"]
+    form["Stripe Payment Element<br/>(cards only)"]
   end
 
   subgraph server["Next.js route handlers"]
     gate{"CONTICX_MODE"}
-    refuse["503 browse_only<br/>no Redis · no provider"]
-    routes["guest-session · orders · order status<br/>origin check · guest ownership · request logs"]
-    booking["lib/booking + lib/store<br/>atomic Lua reservation · attempt binding<br/>shared reconciliation policy"]
-    webhook["webhook route<br/>HMAC-SHA512 verification"]
+    refuse["503 browse_only<br/>no database, no Stripe"]
+    routes["guest session, orders, order status"]
+    booking["lib/booking, lib/store<br/>holds and payment rules"]
+    webhook["webhook route<br/>Stripe signature check"]
   end
 
-  redis[("Upstash Redis<br/>orders · inventory · holds<br/>attempts · reconciliation flags")]
-  hs["Hyperswitch API"]
+  redis[("Upstash Redis<br/>seats, holds, orders, limits")]
+  pg[("Postgres<br/>order row: payment id or closed")]
+  stripe["Stripe API<br/>(test mode)"]
 
-  pages -->|"fetch /api/*"| gate
+  pages -->|"/api/*"| gate
   gate -->|"browse-only (default)"| refuse
   gate -->|"full"| routes
   routes --> booking
   webhook --> booking
   booking <--> redis
-  booking -->|"create / retrieve / cancel<br/>under a fixed payment_id"| hs
-  pages --> widget
-  widget -->|"confirm payment"| hs
-  hs -->|"signed webhook"| webhook
+  booking <--> pg
+  booking -->|"create, read, list, cancel"| stripe
+  pages --> form
+  form -->|"confirm card"| stripe
+  stripe -->|"signed message"| webhook
 ```
 
-- **Pages** are App Router pages. Checkout loads the Hyperswitch SDK only
-  once a booking is ready to pay.
-- **Route handlers** are the backend, so the Hyperswitch secret key never
-  reaches the browser. In full mode they check the request's `Origin`
-  against `APP_ORIGIN`, authenticate the guest session, and log one
-  structured line per request.
-- **`lib/store.ts`** holds every state change as a Redis Lua script that
-  validates before it writes. **`lib/booking.ts`** creates or resumes a
-  booking's provider payment. **`lib/payment-policy.ts`** is the single
-  status → action mapping shared by the webhook, the status refresh, and
-  hold expiry.
-- **Redis** is the only store (the event catalog is a static module). There
-  is no background worker: expired holds are reconciled lazily, bounded, on
-  later requests.
+- **Redis** hands out seats. Each state change is one Lua script.
+- **Postgres** holds one row per order: which Stripe payment belongs to it and
+  for how much, or that the order was closed before a payment was saved.
+- **Stripe** says what happened to the money.
+- The event list is a static module. There is no background worker: expired
+  holds are settled on later requests, a few at a time.
 
-## Key engineering decisions
+### How a payment is set up
+
+1. Redis holds the seats and creates the order.
+2. Postgres writes the order row.
+3. Stripe creates the payment. The order id is part of the repeat key, so a
+   retry gets the same payment.
+4. Postgres saves the payment id. Saving and closing the order exclude each
+   other.
+5. Only now does the browser get the payment's client secret.
+
+If Stripe answers with a server error, the app looks for the payment in
+Stripe's list. If it is not there, it tries again with a new repeat key. There
+are three tries. After the third the order is given up: nothing was charged,
+the buyer is told to start a new booking, and the seats go back on sale when
+the hold ends.
+
+A declined card does not end the order. The buyer can try again until the
+hold runs out. The seats are freed then: the app cancels the payment at
+Stripe, reads it again, and frees the seats only if it is `canceled`. A
+`succeeded` payment is a sale. No answer keeps the seats held.
+
+## Key decisions
 
 | Decision | Why |
 | --- | --- |
-| Prices are computed on the server from the catalog; the client sends only event, tier, quantity, and a booking-attempt id. | The browser never decides what it pays. |
-| Each state change is one Redis Lua script that validates inputs and key types *before* its first write. | Lua does not roll back; checking first means a failure can't leave a half-written reservation. Concurrent buyers can't oversell. |
-| Webhooks are authenticated (HMAC-SHA512 over the raw body) and treated only as notifications; the app re-reads the payment from Hyperswitch and binds it to the order (id, order, amount, currency) before acting. | A forged or stale webhook can't mark an order paid. |
-| One provider status → action policy for webhooks, status refreshes, and expiry. A failed payment releases its seat only when its business profile, read from the provider, has manual retry off; otherwise it is retained. | The three paths can't disagree, and a failure that could still be retried never frees a seat. |
-| Guest ownership instead of accounts: a 256-bit HttpOnly session cookie; only its SHA-256 hash is stored, bound to each order inside the reservation. | Order ids and payment ids are not access credentials. Missing and foreign orders get the same 404. |
-| A booking attempt id (per *Get tickets* click) is bound atomically to one order. | Reloads, retries, lost responses, and concurrent submissions return the same order, hold, and price instead of booking again. |
-| The provider `payment_id` is chosen and stored before any provider call; every creation retry reuses it. | Relies on Hyperswitch's documented creation idempotency for merchant-provided ids, so retries don't create unrelated payments. |
-| Payment creation never releases seats; uncertain or refused outcomes are kept and flagged for reconciliation. | No provider response proves a payment doesn't exist; seats are released only on authoritative evidence. |
-| `CONTICX_MODE=full` is the only way to enable booking, and full mode refuses to run unless the provider settings are a Hyperswitch sandbox. | A deployment that forgets the setting fails safe (browse-only); one holding live keys can't take a payment. |
-| All Redis keys can live under a namespace (`CONTICX_REDIS_PREFIX`). | The public demo shares a database with older data without reading, writing, or counting it. |
-| Modest Redis-backed usage limits on new guest sessions, new bookings, and status refreshes; retries of an existing booking are never charged. | Bounds public traffic (and sandbox provider calls) without breaking idempotent retries or webhooks. |
-| Structured JSON logs with server-generated request ids and an allow-list of fields. | Requests can be correlated without logging cookies, owner hashes, client secrets, bodies, or provider payloads. |
-
-The full reasoning, failure tables, and provider-contract sources are in
-[`docs/testing.md`](docs/testing.md).
+| The server works out prices from the event list. The browser sends only event, tier, quantity and a booking-attempt id. | The browser never decides what it pays. |
+| Each seat change is one Redis Lua script that checks its inputs before the first write. | Lua does not roll back. Concurrent buyers can't oversell. |
+| The client secret is handed out only after Postgres saved the payment id. | A closed order has no payable payment, so its seats are safe to free. |
+| Stripe's messages are signature-checked and only mean "look at this payment". The app reads it again and matches id, order, amount and currency. | Forged, late, repeated or out-of-order messages can't mark an order paid wrongly. |
+| Messages, status checks and hold expiry share one status rule (`lib/payment-policy.ts`): `succeeded` is paid, `canceled` frees the seats, anything else stays open. | The three paths can't disagree. |
+| A payment made for one of our orders that can't take it is flagged for a person. | It is never silently dropped. |
+| A booking-attempt id, one per *Get tickets* click, is bound to one order. | Reloads and retries return the same order, hold and price. |
+| Guests instead of accounts: a random HttpOnly cookie. Only its hash is stored. | Order ids are not access credentials. |
+| If Postgres knows orders for a tier but Redis has no seat counter, booking stops. | Lost Redis data must not put sold seats back on sale. |
+| A database belongs to one Redis namespace and one Stripe account. New bookings are refused if they don't match. | Two sets of data can't mix. |
+| `CONTICX_MODE=full` is the only way to enable booking. A live Stripe key anywhere in the environment stops the build and the server. | A forgotten setting fails safe, and live money can't be taken. |
+| All Redis keys can sit under a namespace (`CONTICX_REDIS_PREFIX`). Usage limits and structured logs are on. | A shared database stays separate, public traffic is bounded, secrets stay out of logs. |
 
 ## What it does
 
-- Browse events; pick a tier and quantity (up to 4).
-- Checkout holds the seats for ten minutes and shows a live countdown.
-  Reloading resumes the same booking and the same countdown; *Start a
-  separate booking* is a deliberate, different action.
-- Pay in the Hyperswitch widget (card in-page, or redirect flows that return
-  to `/confirmation/<order id>`).
-- The confirmation page polls the order's status — refreshed from the
-  provider on the server, for the owner only — until it resolves.
+- Browse events, pick a tier and a quantity (up to 4).
+- Checkout holds the seats for ten minutes and shows a countdown. Reloading
+  resumes the same booking.
+- Pay with a card in Stripe's form. The confirmation page refreshes the
+  order's status from Stripe on the server until it resolves.
 - Tickets show doors and show times, a QR code of the order id, and an
   **Add to calendar (.ics)** download.
 - **My Tickets** lists the orders this browser owns.
-- Online refunds and the organizer view are deliberately disabled (see
-  limitations).
 
-## Run the full demo locally
+## Run the demo locally
 
-Requirements: Node 24 (see `.nvmrc`), Docker, and npm.
+Requirements: Node 24 (see `.nvmrc`), Docker and npm.
 
 ```bash
 npm ci
@@ -152,62 +135,67 @@ docker compose -f docker-compose.test.yml up -d --wait
 tests/browser/checkout-harness/run.sh
 ```
 
-`run.sh` exports the current commit to a temporary directory, swaps the two
-Hyperswitch widget packages for local stubs (harness-only Next config — the
-real `next.config.ts` is untouched), starts the in-process fake Hyperswitch
-with a control port, and runs the app with `CONTICX_MODE=full` and only
-loopback endpoints and fake keys. It never reads `.env.local`.
-
-Then open <http://127.0.0.1:3000>:
-
-1. Pick a show and tier, press **Get tickets** — checkout shows the order
-   summary, the countdown, and the stub widget.
-2. Press **Pay**. The confirmation page polls while the simulated payment is
-   pending.
-3. Move the simulated payment to `succeeded`:
-
-   ```bash
-   curl -s http://127.0.0.1:38172/payments   # find the payment_id
-   curl -s -X POST "http://127.0.0.1:38172/set-status?payment_id=<id>&status=succeeded"
-   ```
-
-4. The ticket appears; **Add to calendar** downloads an `.ics`. **My
-   Tickets** lists the order.
-
-To exercise failure handling, `POST http://127.0.0.1:38172/knobs` with
-`createFailsAfterInsert=1`, `getReturns500=1`, or
-`createResponseDelayMs=<ms>` (see
-[`tests/browser/checkout-harness/fake-provider.ts`](tests/browser/checkout-harness/fake-provider.ts)).
-
-### Running against your own Hyperswitch sandbox
+Then open <http://127.0.0.1:3000>. `run.sh` runs a copy of the current commit
+with local settings only and never reads `.env.local`. It empties the test
+databases when it starts. A simulated payment stays unpaid until you move it:
 
 ```bash
+curl -s http://127.0.0.1:38172/payments   # find the payment_id
+curl -s -X POST "http://127.0.0.1:38172/set-status?payment_id=<id>&status=succeeded"
+```
+
+## Run against your own Stripe sandbox
+
+You need test-mode Stripe keys, an Upstash-compatible Redis and Postgres. For
+a quick try, the containers in `docker-compose.test.yml` provide both
+databases. Their data is thrown away when they stop, and the tests and the
+harness empty them.
+
+The database has two logins. The **owner** creates the tables and is used only
+by `scripts/migrate.ts`. The **app login** is a member of the role
+`conticx_app`: it can read the tables and change them only through a few
+functions.
+
+```bash
+docker compose -f docker-compose.test.yml up -d --wait
+DATABASE_ADMIN_URL=postgres://conticx_owner:conticx_test_owner@127.0.0.1:38077/conticx_test \
+  npx tsx scripts/migrate.ts
+docker compose -f docker-compose.test.yml exec postgres \
+  psql -U conticx_owner -d conticx_test \
+  -c "create role conticx_web login password 'change-me' in role conticx_app"
 cp .env.example .env.local   # then fill it in
 npm run dev
 ```
 
+For the local containers, set `UPSTASH_REDIS_REST_URL=http://127.0.0.1:38079`
+and `UPSTASH_REDIS_REST_TOKEN=conticx_test_token`.
+
 | Variable | Purpose |
 | --- | --- |
-| `CONTICX_MODE` | `full` enables booking; anything else is browse-only |
-| `APP_ORIGIN` | The app's exact origin; browser mutations from any other origin are refused. Use `http://conticx.localhost:3000` (and open that address) — see below |
+| `CONTICX_MODE` | `full` enables booking. Anything else is browse-only |
+| `APP_ORIGIN` | The app's exact origin. Booking requests from any other origin are refused |
+| `STRIPE_SECRET_KEY` | Test secret key (`sk_test_` or `rk_test_`) |
+| `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` | Test publishable key (`pk_test_`) |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret (`whsec_`). Without it, Stripe's messages are refused |
+| `DATABASE_URL` | Postgres, app login |
+| `DATABASE_ADMIN_URL` | Postgres, owner. Only for `scripts/migrate.ts`, which reads no `.env` file |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Redis |
 | `CONTICX_REDIS_PREFIX` | Optional key namespace, e.g. `dev1` |
-| `CONTICX_RATE_LIMITS` / `CONTICX_DEMO_BOOKINGS_PER_HOUR` | `off` disables the usage limits; the hourly overall booking cap (default 60, daily cap 5×) |
-| `HYPERSWITCH_API_KEY` / `NEXT_PUBLIC_HYPERSWITCH_PUBLISHABLE_KEY` | Sandbox keys (`snd_` / `pk_snd_`) |
-| `HYPERSWITCH_BASE_URL` | `https://sandbox.hyperswitch.io` |
-| `HYPERSWITCH_WEBHOOK_SECRET` | The business profile's `payment_response_hash_key`; without it webhooks are refused |
-| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | A Redis database used only for this app |
+| `CONTICX_RATE_LIMITS` / `CONTICX_DEMO_BOOKINGS_PER_HOUR` | `off` disables usage limits. Overall hourly booking cap (default 60, daily 5 times that) |
+| `STRIPE_TIMEOUT_MS` | Optional time limit per Stripe request (default 10000) |
+| `STRIPE_API_BASE` | Optional, for a stand-in on this machine only (`http://` loopback) |
 
-Use isolated test resources only. **Don't use `http://localhost` with the
-real sandbox:** the sandbox API's edge rejects any request whose body
-contains a loopback URL (`localhost`, `127.0.0.1`) with a 403, and the
-widget's confirm call carries the return URL — so the payment never
-completes. A `*.localhost` name such as `conticx.localhost` resolves to
-your machine in Chrome and is accepted.
+To receive Stripe's messages locally, forward them to
+`/api/webhooks/stripe`, for example with the Stripe CLI:
+`stripe listen --forward-to localhost:3000/api/webhooks/stripe`. It prints the
+signing secret to use.
+
+Test cards: `4242 4242 4242 4242` succeeds, `4000 0000 0000 0002` is
+declined. Use any future expiry and any 3-digit CVC. Don't enter a real card.
 
 ### Browse-only
 
-Run with `CONTICX_MODE` unset (or anything other than `full`). No other
-variables are required.
+Leave `CONTICX_MODE` unset. No other variables are needed.
 
 ## Testing
 
@@ -215,37 +203,18 @@ variables are required.
 npm run lint
 npm run typecheck          # next typegen && tsc --noEmit
 npm run test:unit          # no Docker needed
-npm test                   # unit + integration (Docker test Redis required)
+npm test                   # unit + integration (Docker services required)
 npm run build
 ```
 
-263 tests in 30 files (54 unit, 209 integration). Integration tests drive the
-real route handlers against a dedicated local Redis (behind the same REST
-protocol as Upstash) and an in-process fake Hyperswitch, and assert on raw
-stored state and recorded provider calls — not only HTTP responses. A
-loopback-only network guard makes it impossible for the suite to reach a
-real service. Highlights:
+411 tests in 35 files (110 unit, 301 integration). Integration tests call the real route handlers against a
+local Redis and Postgres and a stand-in for Stripe, and check stored data and
+the requests made, not only HTTP responses. A guard on `fetch` blocks any
+non-local address. Details, including what the tests do not prove, are in
+[`docs/testing.md`](docs/testing.md).
 
-- concurrency: overselling, double releases, concurrent duplicate bookings;
-- webhooks: forged, tampered, replayed, and out-of-order deliveries;
-- guest isolation, legacy-order inaccessibility, origin checks;
-- booking-attempt replay and every payment-creation failure boundary,
-  including deterministic tests of stale workers in the pre-association
-  window;
-- the real checkout component under React Strict Mode (jsdom);
-- calendar file content, structured logs and secret exclusion, and
-  browse-only enforcement;
-- the public-sandbox guards: key-namespace isolation, sandbox-only provider
-  settings, usage limits, and declined-payment finality read from the
-  payment's profile.
-
-The provider behaviour the code relies on was also checked against the real
-Hyperswitch sandbox; the observations are recorded in
-[`docs/testing.md`](docs/testing.md#observed-sandbox-contract).
-
-`scripts/spike-test.ts` fires concurrent bookings at a running local
-instance and checks the raw inventory counter. Details of what each suite
-proves — and what it does not — are in [`docs/testing.md`](docs/testing.md).
+`scripts/spike-test.ts` sends concurrent bookings to a local instance and
+checks the seat counter.
 
 ## Observability
 
@@ -268,60 +237,40 @@ through the runtime console:
 
 No external monitoring service or logging dependency is used.
 
-## Known limitations and deferred work
+## Known limitations
 
-- **Sandbox only.** Verified against the Hyperswitch sandbox with its dummy
-  card connector (success, decline, cancellation, duplicate `payment_id`,
-  retrieval, profile reads); 3DS, redirect, and wallet flows have not been
-  exercised. Nothing here is set up for live payments.
-- **No background recovery.** Uncertain or refused payment outcomes, and
-  payment-less expired holds, stay held and flagged in `reconcile_needed`
-  until a verified provider status resolves them; flags are not cleared
-  automatically. [`docs/operations.md`](docs/operations.md) has the operator
-  report and re-check.
-- **The hosted card form can be slow to appear** — the Hyperswitch widget
-  loads from the provider; Pay stays disabled until it is ready.
-- **Refunds and the organizer view are disabled.** The refund endpoint
-  answers `503`; there is no admin login.
-- **Same-browser tickets only.** No accounts, email, or cross-device
-  recovery; clearing browser data removes access. Two brand-new tabs racing
-  on a first visit can end up with different guest sessions.
-- **Usage limits are coarse.** Fixed windows per client address, guest, and
-  overall; clients behind one shared address share its allowance.
-- **Fictional catalog.** Three hard-coded shows dated autumn 2026, all at
-  Brooklyn venues. Event dates, doors times, and show times are displayed in
-  each venue's own IANA time zone (`America/New_York`) on every page and
-  ticket, whatever the server's or the viewer's zone — a show is listed at
-  the venue's wall-clock time, without a zone label. The calendar file
-  carries the exact start instant in UTC, so calendar apps show it in the
-  viewer's zone. (v0.1.0 used the server's zone, which put times on the UTC
-  host four hours late; fixed in v0.1.1.)
-- **Not production-ready.** No load testing, no production deployment
-  review, no live payments.
+- **Test mode only.** Live keys are refused. Cards and US dollars only.
+- **Not checked against real Stripe by the automated tests.** They use a
+  stand-in.
+- **Refunds are off.** The refund endpoint answers `503`. A refund made in the
+  Stripe dashboard is not picked up: the ticket stays valid.
+- **ConTicx counts as the seller.** A real ticket shop would owe most of the
+  money to the event organiser. That is not modelled.
+- **No background recovery.** Uncertain or refused payments stay held and are
+  flagged for a person. Flags are not cleared automatically. See
+  [`docs/operations.md`](docs/operations.md).
+- **No organizer view** and no admin login.
+- **Same-browser tickets only.** No accounts, email or recovery on another
+  device.
+- **Usage limits are coarse.** Fixed windows per client address, guest and
+  overall.
+- **Fictional shows.** Their dates are worked out from today (3, 4 and 6 weeks
+  after the current week, moving each Monday), so they stay in the future. A
+  bought ticket keeps its date. Times are shown in the venue's time zone.
+- **Not production-ready.** No load testing and no production review.
 
-## Release and hosting status
+## Releases and hosting
 
-Releases are tagged and published on
-[GitHub](https://github.com/Namantyagi2727/ConTicx/releases):
-**v0.1.0** (portfolio release, [notes](docs/release-notes/v0.1.0.md)),
-**v0.1.1** (venue-time display fix, [notes](docs/release-notes/v0.1.1.md)),
-and **v0.2.0** (public sandbox booking, [notes](docs/release-notes/v0.2.0.md)).
-
-The public demo at <https://conticx.vercel.app> is a Production build of the
-latest release tag running in full sandbox mode, deployed manually with the
-Vercel CLI from a clean export of that tag (v0.1.x ran browse-only). Each
-release's GitHub page records its deployment; [`docs/deploy-prerequisites.md`](docs/deploy-prerequisites.md)
-describes how the build is made and its provenance. Automatic Vercel Git
-deployments stay disabled in [`vercel.json`](vercel.json), so merging to
-`main` does not change the hosted demo. Standard Deployment Protection keeps
-every other deployment URL, including older builds, behind Vercel login.
+Tagged releases **v0.1.0**, **v0.1.1** and **v0.2.0** are on
+[GitHub](https://github.com/Namantyagi2727/ConTicx/releases). The hosted demo
+runs one of those releases, not this code. Automatic Vercel Git deployments
+are disabled in [`vercel.json`](vercel.json), so merging does not change it.
 
 ## Documentation
 
-- [`docs/testing.md`](docs/testing.md) — test strategy, per-phase guarantees,
-  failure tables, provider-contract sources.
-- [`docs/deploy-prerequisites.md`](docs/deploy-prerequisites.md) — what must
-  be true before anything is deployed.
-- [`docs/operations.md`](docs/operations.md) — keeping the public sandbox
-  demo usable: settings, the operator report, unresolved orders, fresh data.
-- [`docs/walkthrough.md`](docs/walkthrough.md) — demo recording script.
+- [`docs/testing.md`](docs/testing.md): how the tests work and what they show.
+- [`docs/operations.md`](docs/operations.md): database setup, the operator
+  report, unresolved orders.
+- [`docs/deploy-prerequisites.md`](docs/deploy-prerequisites.md): what must be
+  true before a deployment.
+- [`docs/walkthrough.md`](docs/walkthrough.md): demo recording script.

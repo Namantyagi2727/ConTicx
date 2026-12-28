@@ -1,73 +1,59 @@
 # Walkthrough recording script
 
-A 2–3 minute screen recording of ConTicx. No recording was captured as part
-of the closeout (the available browser tooling has no video capture), so this
-is a script and set of reproducible steps to record one.
+A 2 to 3 minute screen recording. None has been made yet.
 
-**Label simulated payments on screen.** Everything in Part 2 uses the local
-checkout harness: a fake Hyperswitch and a stub payment widget. Say so at
-the start of Part 2 and keep the `TEST PAYMENT WIDGET (STUB)` box visible.
+**Say that payments are simulated.** Part 2 uses the checkout harness: a
+stand-in for Stripe and a stub card form. Keep the
+`TEST PAYMENT FORM (STUB)` box visible.
 
-## Setup (before recording)
+## Setup
 
 ```bash
 npm ci
 docker compose -f docker-compose.test.yml up -d --wait
-tests/browser/checkout-harness/run.sh            # full mode, http://127.0.0.1:3000
+tests/browser/checkout-harness/run.sh            # http://127.0.0.1:3000
 ```
 
-For Part 1, in a second terminal, run a browse-only production build with no
-environment variables:
+For Part 1, in a second terminal, build a browse-only copy with no settings:
 
 ```bash
-mkdir -p /tmp/conticx-browse && git archive HEAD | tar -x -C /tmp/conticx-browse && cd /tmp/conticx-browse
+TMP=$(mktemp -d) && git archive HEAD | tar -x -C "$TMP" && cd "$TMP"
 npm ci && env -i PATH="$PATH" HOME="$HOME" npx next build
 env -i PATH="$PATH" HOME="$HOME" npx next start -p 3001   # http://localhost:3001
 ```
 
-Use a fresh browser profile (or a private window) so no earlier guest
-session exists.
+Use a fresh browser profile or a private window.
 
-## Part 1 — the public, browse-only demo (≈30 s)
+## Part 1: browse-only (30 s)
 
-1. Open <http://localhost:3001>. Point out the *Portfolio demo* label and the
-   browse-only note.
-2. Open an event. Tiers show capacity, not live availability, and the buy
-   controls are replaced by the browse-only explanation.
-3. Narrate: in this mode the booking, order, ticket, and webhook routes
-   refuse on the server, before touching Redis or the payment provider, and
-   the deployment needs no credentials.
+1. Open <http://localhost:3001> and point out the browse-only note.
+2. Open a show. The buy controls are replaced by the explanation.
+3. Say: booking, order and webhook routes refuse on the server, and no
+   credentials are needed.
 
-## Part 2 — the full flow, simulated payments (≈90 s)
+## Part 2: booking, simulated payments (90 s)
 
-> "This part runs locally against a simulated payment provider. Nothing
-> here talks to real Hyperswitch."
-
-1. Open <http://127.0.0.1:3000>, choose **Midnight Parade**, select **VIP**,
-   quantity **2**, press **Get tickets**.
-2. Checkout: point out the server-computed total ($200 + $20 fee), the
-   ten-minute countdown, and the stub widget.
-3. **Reload the page.** Same order, and the countdown continues instead of
-   resetting — the booking attempt in the URL is idempotent on the server.
-4. Press **Pay**. The confirmation page shows *Still confirming your
-   payment*.
-5. In a terminal, mark the simulated payment as succeeded:
+1. Open <http://127.0.0.1:3000>, choose **Midnight Parade**, **VIP**, quantity
+   **2**, and press **Get tickets**.
+2. Show the total ($200 + $20 fee), the ten-minute countdown and the stub.
+3. Reload. Same order, and the countdown continues.
+4. In the browser console, set `localStorage.stripeStubMode = "decline"` and
+   press **Pay**. The card is declined and the seats stay held.
+5. Run `localStorage.removeItem("stripeStubMode")` and press **Pay** again.
+6. The confirmation page waits until the payment succeeds at the stand-in. In
+   a terminal, find the payment id and move it:
 
    ```bash
    curl -s http://127.0.0.1:38172/payments
    curl -s -X POST "http://127.0.0.1:38172/set-status?payment_id=<id>&status=succeeded"
    ```
 
-6. The ticket appears: doors and show times, the QR code, *Valid for entry*.
-   Press **Add to calendar** and open the `.ics`.
-7. Open **My tickets** — the order is listed for this browser only.
+7. The ticket appears. Press **Add to calendar**.
+8. Open **My tickets**.
 
-## Part 3 — what is underneath (≈30 s, optional)
+## Part 3: underneath (30 s, optional)
 
-- Show a structured log line from the harness terminal (`"event":"request"`,
-  `op`, `outcome`, `durationMs`, `requestId`) and the matching
-  `X-Request-Id` response header.
-- Open the same confirmation URL in a private window: *This order isn't
-  available* — order ids are not access credentials.
-- Mention the test suite (`npm test`, 239 tests) and that real Hyperswitch
-  behaviour is documented but unverified.
+- A log line from the harness terminal (`"event":"request"`) and the matching
+  `X-Request-Id` header.
+- The confirmation URL in a private window: *This order isn't available*.
+- `npm test`.
