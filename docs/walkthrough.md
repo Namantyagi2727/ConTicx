@@ -1,59 +1,38 @@
 # Walkthrough recording script
 
-A 2 to 3 minute screen recording. None has been made yet.
-
-**Say that payments are simulated.** Part 2 uses the checkout harness: a
-stand-in for Stripe and a stub card form. Keep the
-`TEST PAYMENT FORM (STUB)` box visible.
+About two minutes around the break-it page. No recording has been made yet.
 
 ## Setup
 
-```bash
-npm ci
-docker compose -f docker-compose.test.yml up -d --wait
-tests/browser/checkout-harness/run.sh            # http://127.0.0.1:3000
-```
+Record against [your own Stripe sandbox](../README.md#run-against-your-own-stripe-sandbox)
+if you can: the payments are then real test-mode payments. Set `APP_ORIGIN` and
+`STRIPE_WEBHOOK_SECRET`, or the runs can't start or deliver messages.
 
-For Part 1, in a second terminal, build a browse-only copy with no settings:
+Otherwise use the checkout harness (see the
+[README](../README.md#the-break-it-page)) and **say that Stripe is a stand-in**.
+The page's own wording still says Stripe's test mode.
 
-```bash
-TMP=$(mktemp -d) && git archive HEAD | tar -x -C "$TMP" && cd "$TMP"
-npm ci && env -i PATH="$PATH" HOME="$HOME" npx next build
-env -i PATH="$PATH" HOME="$HOME" npx next start -p 3001   # http://localhost:3001
-```
+Use a private window. A visitor gets 5 runs an hour, so don't rehearse in the
+window you record.
 
-Use a fresh browser profile or a private window.
+## Script
 
-## Part 1: browse-only (30 s)
+1. **Open `/break-it` (15 s).** Read the headline. "Test mode, no real money."
+   Point at *Real* and *Simulated* on the cards.
+2. **Pay twice (30 s).** Press **Run it**. Both bookings give one order, and the
+   books get one sale: $40.00 ticket plus $4.00 fee. Show the entry and Stripe's
+   fee, then *Total of all lines*: $0.00.
+3. **The connection breaks after paying (30 s).** Point at the **Simulated**
+   label: the server isn't really stopped. After paying, the books are empty.
+   The next look writes the sale. Looking again adds nothing.
+4. **Two refunds at once (30 s).** Two tickets, $88.00. One request is paid
+   back, the other is turned away. All ten seats are free again. Stripe's fee
+   stays as our cost.
+5. **Result (15 s).** Read the result lines: the books balance, they match
+   Stripe, no problems with the order. Say it only if the page does.
 
-1. Open <http://localhost:3001> and point out the browse-only note.
-2. Open a show. The buy controls are replaced by the explanation.
-3. Say: booking, order and webhook routes refuse on the server, and no
-   credentials are needed.
+## If there is time
 
-## Part 2: booking, simulated payments (90 s)
-
-1. Open <http://127.0.0.1:3000>, choose **Midnight Parade**, **VIP**, quantity
-   **2**, and press **Get tickets**.
-2. Show the total ($200 + $20 fee), the ten-minute countdown and the stub.
-3. Reload. Same order, and the countdown continues.
-4. In the browser console, set `localStorage.stripeStubMode = "decline"` and
-   press **Pay**. The card is declined and the seats stay held.
-5. Run `localStorage.removeItem("stripeStubMode")` and press **Pay** again.
-6. The confirmation page waits until the payment succeeds at the stand-in. In
-   a terminal, find the payment id and move it:
-
-   ```bash
-   curl -s http://127.0.0.1:38172/payments
-   curl -s -X POST "http://127.0.0.1:38172/set-status?payment_id=<id>&status=succeeded"
-   ```
-
-7. The ticket appears. Press **Add to calendar**.
-8. Open **My tickets**.
-
-## Part 3: underneath (30 s, optional)
-
-- A log line from the harness terminal (`"event":"request"`) and the matching
-  `X-Request-Id` header.
-- The confirmation URL in a private window: *This order isn't available*.
-- `npm test`.
+In a terminal, with the same settings, run `npm run check:books` and show the
+report ([operations](operations.md#the-daily-check)). It compares movements
+older than 15 minutes, so runs made just now aren't in that comparison yet.

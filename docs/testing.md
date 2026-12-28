@@ -86,12 +86,13 @@ build.
 
 ## What the tests cover
 
-686 tests in 40 files (140 unit, 546 integration). They check raw Redis and
+885 tests in 45 files (192 unit, 693 integration). They check raw Redis and
 Postgres data and the requests the stand-in received, not only HTTP answers.
 
-`npm run test:stripe` is separate: 10 checks of what the app relies on, against
+`npm run test:stripe` is separate: 11 checks of what the app relies on, against
 Stripe's real test mode. It needs `STRIPE_SECRET_KEY` (a test key, from the
-shell or `.env.local`) and is never part of `npm test`.
+shell or `.env.local`) and is never part of `npm test`. Use another sandbox than
+the app's: its payments would show up in the daily check.
 
 - **Seats:** no overselling under concurrent bookings, one release per order,
   no partial writes on bad input, and no reset when a counter is lost.
@@ -127,7 +128,20 @@ What they do not prove:
 - Refunds, their timing and their failures are the stand-in's, not Stripe's.
 - The random rounds only try the faults and orders they happen to pick.
 - Their recovery step calls `finishOpenRefunds` and delivers some messages
-  again. In the app nothing calls the first on a schedule.
+  again. In the app only the daily check calls the first on a schedule, and
+  only on a deployment.
+
+## Daily check and break-it page
+
+| File | What it covers |
+| --- | --- |
+| `tests/unit/compare-movements.test.ts` | The comparison alone: each difference found once, under the right name, with totals that explain each other |
+| `tests/integration/daily-check.test.ts` | Planted differences, unfinished work done first, the compared span, many pages, orders moving during a check, a check that can't finish, saved reports, the daily call and the command |
+| `tests/integration/break-it.test.ts` | Each scenario through the real routes, every step compared with Postgres, Redis and the stand-in. Runs that break part way, who can read a run, limits, paying only in test mode. `BREAK_IT_ALL=1` breaks each scenario at every call, not a few |
+| `tests/unit/break-it-page.test.ts` | The page in jsdom: what it says before, during and after a run, lost answers and reloads |
+
+They don't run `vercel.json`'s schedule or a real browser, and Stripe's
+messages and movements come from the stand-in.
 
 ## What they do not show
 
