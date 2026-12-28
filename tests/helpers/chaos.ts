@@ -75,22 +75,29 @@ export const DEAD = Symbol("the server died");
 const never = () => new Promise<never>(() => {});
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+// Runs something of the test's own from inside a server's request, without it
+// counting as one of the server's calls.
+export function outside<T>(act: () => Promise<T>): Promise<T> {
+  return context.exit(act);
+}
+
 const [host, port] = [new URL(TEST_DATABASE_URL).hostname, Number(new URL(TEST_DATABASE_URL).port)];
 const context = new AsyncLocalStorage<Server>();
 
 async function loadApp() {
   vi.resetModules();
-  const [orders, refund, status, webhook, store, refunds, installation, db] = await Promise.all([
+  const [orders, refund, status, webhook, breakIt, store, refunds, installation, db] = await Promise.all([
     import("@/app/api/orders/route"),
     import("@/app/api/orders/[id]/refund/route"),
     import("@/app/api/orders/[id]/status/route"),
     import("@/app/api/webhooks/stripe/route"),
+    import("@/app/api/break-it/route"),
     import("@/lib/store"),
     import("@/lib/refunds"),
     import("@/lib/installation"),
     import("@/lib/db"),
   ]);
-  return { orders, refund, status, webhook, store, refunds, installation, db };
+  return { orders, refund, status, webhook, breakIt, store, refunds, installation, db };
 }
 
 interface Connection {
@@ -140,6 +147,11 @@ export class Server {
   arm(crash: Crash | null): void {
     this.crash = crash;
     this.seen = { redis: 0, stripe: 0, postgres: 0 };
+  }
+
+  // Calls since the server was last armed.
+  get calls(): Record<Service, number> {
+    return { ...this.seen };
   }
 
   // Counts a call and says whether this is the one that goes wrong.
@@ -281,10 +293,16 @@ export class Chaos {
   private late: { due: number; send: () => Promise<unknown> }[] = [];
   private uninstall: (() => void) | null = null;
 
-  install(): void {
+  // Returns what undoes it.
+  install(): () => void {
     const real = globalThis.fetch;
     globalThis.fetch = (input, init) => this.fetch(real, input, init);
-    this.uninstall = () => (globalThis.fetch = real);
+    const undo = () => {
+      globalThis.fetch = real;
+      this.uninstall = null;
+    };
+    this.uninstall = undo;
+    return undo;
   }
 
   async server(): Promise<Server> {
