@@ -83,6 +83,7 @@ export class FakeStripe {
   private readonly charges = new Map<string, { id: string; movement: string }>(); // by payment id
   private readonly refunds = new Map<string, FakeRefund>();
   private readonly movements = new Map<string, FakeMovement>();
+  private readonly events: { id: string; type: string; created: number; object: unknown }[] = [];
   private server: Server | null = null;
   private seq = 0;
 
@@ -111,6 +112,12 @@ export class FakeStripe {
   // Refuses every create request with this answer.
   createRefusal: { status: number; code: string } | null = null;
   readonly createGates: CreateGate[] = [];
+  // Stripe has not written its messages yet.
+  eventsLate = false;
+  // The list of balance movements answers 500.
+  movementListReturns500 = false;
+  // Refuses every confirm request with this code.
+  confirmRefusal: string | null = null;
   // Stripe is late with the fee record of paid charges.
   movementsLate = false;
   // Refund lists answer 500.
@@ -152,6 +159,10 @@ export class FakeStripe {
     this.charges.clear();
     this.refunds.clear();
     this.movements.clear();
+    this.events.length = 0;
+    this.eventsLate = false;
+    this.movementListReturns500 = false;
+    this.confirmRefusal = null;
     this.movementsLate = false;
     this.refundListReturns500 = false;
     this.refundErrors = { count: 0, when: "before" };
@@ -203,6 +214,10 @@ export class FakeStripe {
       throw new Error(`fake stripe: a ${payment.status} payment can't be paid`);
     }
     payment.status = card === "ok" ? "succeeded" : "requires_payment_method";
+    if (card === "ok") {
+      this.chargeOf(payment);
+      this.note("payment_intent.succeeded", { ...payment });
+    }
     return payment;
   }
 
@@ -219,6 +234,28 @@ export class FakeStripe {
   allMovements(): FakeMovement[] {
     for (const payment of this.payments.values()) this.chargeOf(payment);
     return [...this.movements.values()];
+  }
+
+  // Money leaving for our bank account. The app doesn't book it.
+  payout(amount: number): string {
+    return this.move("payout", -amount, 0, `po_${++this.seq}`);
+  }
+
+  // A buyer's bank takes a payment back, with a fee. The app doesn't book it.
+  dispute(paymentId: string): string {
+    return this.move("adjustment", -this.payments.get(paymentId)!.amount, 1500, `du_${++this.seq}`);
+  }
+
+  // Changes a movement behind everyone's back, or removes it. Plants a
+  // difference for the daily check to find.
+  tamper(id: string, change: Partial<FakeMovement> | null): void {
+    if (change === null) this.movements.delete(id);
+    else Object.assign(this.movements.get(id)!, change);
+  }
+
+  private note(type: string, object: unknown): void {
+    const id = `evt_${++this.seq}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    this.events.push({ id, type, created: Math.floor(Date.now() / 1000), object });
   }
 
   balance(): number {
@@ -299,6 +336,7 @@ export class FakeStripe {
     };
     this.refunds.set(refund.id, refund);
     if (this.refundMode === "instant") this.settleRefund(refund.id);
+    this.note("refund.created", { ...refund });
     return refund;
   }
 
@@ -314,6 +352,13 @@ export class FakeStripe {
         balance_transaction: this.movementsLate ? null : this.movements.get(charge.movement),
       },
     };
+  }
+
+  private showSource(id: string): unknown {
+    const refund = this.refunds.get(id);
+    if (refund) return { id, object: "refund", payment_intent: refund.payment_intent };
+    const paid = [...this.charges].find(([, charge]) => charge.id === id);
+    return { id, object: "charge_or_other", ...(paid ? { payment_intent: paid[0] } : {}) };
   }
 
   private showRefund(refund: FakeRefund): unknown {
@@ -375,6 +420,48 @@ export class FakeStripe {
 
     const cancel = path.match(/^\/v1\/payment_intents\/([^/]+)\/cancel$/);
     if (method === "POST" && cancel) return this.cancel(res, decodeURIComponent(cancel[1]));
+
+    const confirm = path.match(/^\/v1\/payment_intents\/([^/]+)\/confirm$/);
+    if (method === "POST" && confirm) {
+      const payment = this.payments.get(decodeURIComponent(confirm[1]));
+      if (!payment) return fail(res, 404, "invalid_request_error", "resource_missing");
+      if (this.confirmRefusal) return fail(res, 402, "card_error", this.confirmRefusal);
+      if (payment.status === "succeeded" || payment.status === "canceled") {
+        return fail(res, 400, "invalid_request_error", "payment_intent_unexpected_state");
+      }
+      this.pay(payment.id);
+      return send(res, 200, this.showPayment(payment));
+    }
+
+    if (method === "GET" && path === "/v1/events") {
+      const gte = Number(url.searchParams.get("created[gte]") ?? 0);
+      const type = url.searchParams.get("type");
+      const rows = this.eventsLate ? [] : this.events.filter((e) => e.created >= gte && (!type || e.type === type));
+      return send(res, 200, {
+        object: "list",
+        url: "/v1/events",
+        has_more: false,
+        data: [...rows].reverse().map(({ object, ...event }) => ({
+          ...event, object: "event", livemode: false, data: { object },
+        })),
+      });
+    }
+
+    if (method === "GET" && path === "/v1/balance_transactions") {
+      if (this.movementListReturns500) return fail(res, 500, "api_error");
+      const gte = Number(url.searchParams.get("created[gte]") ?? 0);
+      const lte = Number(url.searchParams.get("created[lte]") ?? Infinity);
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? 10), 100);
+      let rows = this.allMovements().reverse().filter((m) => m.created >= gte && m.created <= lte);
+      const after = url.searchParams.get("starting_after");
+      if (after) rows = rows.slice(rows.findIndex((m) => m.id === after) + 1);
+      return send(res, 200, {
+        object: "list",
+        url: "/v1/balance_transactions",
+        has_more: rows.length > limit,
+        data: rows.slice(0, limit).map((m) => ({ ...m, source: this.showSource(m.source) })),
+      });
+    }
 
     const get = path.match(/^\/v1\/payment_intents\/([^/]+)$/);
     if (method === "GET" && get) {
@@ -480,7 +567,10 @@ export class FakeStripe {
     } else if (failing && this.refundErrors.when === "before") {
       answer = { status: 500, body: errorBody("api_error") };
     } else {
-      const made = this.makeRefund(body.payment_intent, Number(body.amount), metadataOf(body));
+      // Without an amount Stripe gives back everything that is left.
+      const paid = this.payments.get(body.payment_intent)?.amount ?? 0;
+      const amount = body.amount === undefined ? paid - this.refundedOf(body.payment_intent) : Number(body.amount);
+      const made = this.makeRefund(body.payment_intent, amount, metadataOf(body));
       if (typeof made === "string") answer = { status: 400, body: errorBody("invalid_request_error", made) };
       else if (failing) answer = { status: 500, body: errorBody("api_error") };
       else answer = { status: 200, body: this.showRefund(made) };

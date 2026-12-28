@@ -225,6 +225,7 @@ describe("the app's login", () => {
       "refund_left",
       "refuse_refund",
       "request_refund",
+      "save_check",
       "save_payment_id",
     ]);
   });

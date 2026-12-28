@@ -120,10 +120,14 @@ export async function pursueRefund(request: RefundRequest, isNew = false): Promi
 // Continues requests that stopped halfway, and frees seats of returned tickets
 // that Redis doesn't know about yet. For the daily run, which comes
 // with the daily check; until then nothing calls it on a schedule.
-export async function finishOpenRefunds(limit = 50): Promise<{ looked: number; failed: number }> {
+export async function finishOpenRefunds(
+  limit = 50,
+  deadline = Infinity
+): Promise<{ looked: number; failed: number }> {
   const stalled = await stalledRefundRequests(limit);
   let failed = 0;
   for (const request of stalled) {
+    if (Date.now() > deadline) break;
     try {
       await pursueRefund(request);
     } catch {
@@ -132,6 +136,7 @@ export async function finishOpenRefunds(limit = 50): Promise<{ looked: number; f
   }
   let behind = 0;
   for (const { orderId, paymentId, returned } of await lateReturns(5000)) {
+    if (Date.now() > deadline) break;
     try {
       const order = await peekOrder(orderId);
       if (!order || (order.ticketsReturned ?? 0) >= returned) continue;

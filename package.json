@@ -13,7 +13,8 @@
     "test:integration": "vitest run --project integration",
     "spike-test": "tsx scripts/spike-test.ts",
     "test:stripe": "node --env-file-if-exists=.env.local node_modules/vitest/vitest.mjs run --config vitest.live.config.ts",
-    "migrate": "tsx scripts/migrate.ts"
+    "migrate": "tsx scripts/migrate.ts",
+    "check:books": "tsx scripts/daily-check.ts"
   },
   "dependencies": {
     "@stripe/react-stripe-js": "8.0.1",

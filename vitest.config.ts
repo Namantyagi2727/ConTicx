@@ -34,6 +34,8 @@ const testEnv = {
   // The suite creates many bookings on purpose; the demo's usage limits are
   // switched on per test where they are what is being tested.
   CONTICX_RATE_LIMITS: "off",
+  // The daily check looks twice at what doesn't fit; 12 seconds apart for real.
+  DAILY_CHECK_PAUSE_MS: "600",
 };
 
 export default defineConfig({

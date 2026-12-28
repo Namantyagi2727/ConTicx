@@ -6,6 +6,7 @@
 // timeout or an error never counts as proof that no payment exists.
 
 import Stripe from "stripe";
+import type { StripeMovement } from "./compare-movements";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -370,6 +371,96 @@ export async function sendRefund(request: {
     }
     return { kind: "unsure" };
   }
+}
+
+// Every balance movement in a time span by Stripe's clock (seconds, both ends
+// included), oldest first. Null when Stripe did not give us all of it.
+export async function listMovements(from: number | null, to: number): Promise<StripeMovement[] | null> {
+  const movements: StripeMovement[] = [];
+  let startingAfter: string | undefined;
+  try {
+    for (;;) {
+      const page = await stripe().balanceTransactions.list(
+        {
+          created: { ...(from === null ? {} : { gte: from }), lte: to },
+          limit: 100,
+          expand: ["data.source"],
+          ...(startingAfter ? { starting_after: startingAfter } : {}),
+        },
+        { timeout: timeoutFor() }
+      );
+      for (const raw of page.data) {
+        const m = toMovement(raw);
+        if (!m) return null;
+        const source = raw.source as string | { id?: string; payment_intent?: unknown } | null;
+        const payment = typeof source === "object" ? source?.payment_intent : null;
+        movements.push({
+          id: m.id,
+          net: m.net,
+          fee: m.fee,
+          created: m.created,
+          type: raw.type,
+          sourceId: typeof source === "string" ? source : (source?.id ?? null),
+          paymentId: isValidPaymentId(payment) ? payment : null,
+        });
+      }
+      if (!page.has_more || page.data.length === 0) return movements.reverse();
+      startingAfter = page.data[page.data.length - 1].id;
+    }
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Only for the break-it page. stripe() refuses anything but a test key on
+// every call, so none of this can touch real money.
+// ---------------------------------------------------------------------------
+
+// Pays with Stripe's test card, as a buyer would in Stripe's form. The card
+// that puts the money straight into the available balance, so a refund right
+// after it doesn't have to wait. Call it through payAsBuyer only.
+export async function confirmWithTestCard(
+  paymentId: string,
+  repeatKey: string,
+  returnUrl: string
+): Promise<{ kind: "paid" } | { kind: "refused"; code: string } | { kind: "unsure" }> {
+  try {
+    const payment = await stripe().paymentIntents.confirm(
+      paymentId,
+      { payment_method: "pm_card_bypassPending", return_url: returnUrl },
+      { idempotencyKey: repeatKey, timeout: timeoutFor() }
+    );
+    return payment.status === "succeeded" ? { kind: "paid" } : { kind: "refused", code: payment.status };
+  } catch (err) {
+    const status = httpStatus(err);
+    const code = err instanceof Stripe.errors.StripeError ? err.code : undefined;
+    return status !== null && status >= 400 && status < 500 && code
+      ? { kind: "refused", code }
+      : { kind: "unsure" };
+  }
+}
+
+// A refund the app knows nothing about, as if made in Stripe's dashboard.
+export async function refundOutsideApp(paymentId: string, repeatKey: string): Promise<string> {
+  const refund = await stripe().refunds.create(
+    { payment_intent: paymentId },
+    { idempotencyKey: repeatKey, timeout: timeoutFor() }
+  );
+  return refund.id;
+}
+
+// Stripe's own message about a payment or refund, once Stripe has written it.
+export async function findMessage(type: string, objectId: string, since: number): Promise<Stripe.Event | null> {
+  const list = await stripe().events.list(
+    { type, created: { gte: since - 5 }, limit: 100 },
+    { timeout: timeoutFor() }
+  );
+  return list.data.find((e) => (e.data.object as { id?: string }).id === objectId) ?? null;
+}
+
+export function isStripeError(err: unknown): boolean {
+  return err instanceof Stripe.errors.StripeError;
 }
 
 // The account behind the secret key. Throws when Stripe does not answer.
