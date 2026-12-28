@@ -1,46 +1,40 @@
-import { afterEach, describe, expect, it } from "vitest";
+// One booking attempt gives one order, one hold and one payment, whatever is
+// retried, lost, delayed or sent twice. Every case goes through the real order
+// route (or the real store) and checks what is stored in Redis and Postgres and
+// what Stripe's stand-in was asked, not only the answer.
+
 import { randomUUID } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { POST as createOrderRoute } from "@/app/api/orders/route";
 import { GET as readOrderRoute } from "@/app/api/orders/[id]/route";
-import { newPaymentRequestId } from "@/lib/hyperswitch";
+import { closeDb } from "@/lib/db";
+import { getEvent } from "@/lib/events";
+import { hashGuestCredential } from "@/lib/guest-session";
+import { openPaymentOrder, readPaymentOrder } from "@/lib/payment-orders";
 import {
   attachPaymentId,
-  claimPaymentLease,
   getReconciliationFlag,
-  releasePaymentLease,
   reserveBookingAttempt,
   transitionOrder,
   updateOrderStatus,
 } from "@/lib/store";
 import type { Order } from "@/lib/types";
-import { getFake } from "../setup/integration";
+import { adminDb } from "../helpers/database";
 import { beforeRedisCommandOnce, failRedisCommand, rejectRequests } from "../helpers/faults";
-import { makeTestRedis, snapshotRedis } from "../helpers/redis";
-import { makeOrder } from "../helpers/orders";
 import { guestRequest, newGuest, orderRequest } from "../helpers/guest";
-import { hashGuestCredential } from "@/lib/guest-session";
-
-// REGRESSION — Phase 1B.5: idempotent booking attempts and safe payment
-// creation. Every case drives the real order route (or the real store) against
-// local Redis and the fake provider, and asserts stored orders, attempt
-// records, inventory, holds, owner indexes, payment associations, and the
-// provider calls the fake recorded — not only HTTP responses.
-//
-// The fake models the provider contract this phase relies on: a caller-chosen
-// payment_id, a duplicate create rejected with 400/HE_01 without returning the
-// existing payment (upstream implementation, not documented), retrieval by id.
-// That does not establish parity with the hosted provider.
+import { makeOrder } from "../helpers/orders";
+import { makeTestRedis, snapshotRedis } from "../helpers/redis";
+import { getFake } from "../setup/integration";
 
 const r = makeTestRedis();
 const INV_KEY = "inventory:midnight-parade:VIP";
 const VIP = { eventId: "midnight-parade", tierName: "VIP" };
+// Part of the script that copies the payment id to the order in Redis.
+const ATTACH_SCRIPT = "ORDER['PAYMENTID'] = PAYMENTID";
 
-const envBackup = { ...process.env };
 afterEach(() => {
-  for (const k of ["HYPERSWITCH_TIMEOUT_MS", "BOOKING_PAYMENT_LEASE_MS"]) {
-    if (envBackup[k] === undefined) delete process.env[k];
-    else process.env[k] = envBackup[k];
-  }
+  delete process.env.STRIPE_TIMEOUT_MS;
+  vi.useRealTimers();
 });
 
 function book(cookie: string, attemptId: string, quantity = 1, extra: Record<string, unknown> = {}) {
@@ -56,34 +50,57 @@ async function orders(): Promise<Order[]> {
   return Promise.all(keys.map(async (k) => (await r.get<Order>(k))!));
 }
 
-async function inventory(): Promise<number> {
+async function storedOrder(id: string): Promise<Order> {
+  return (await r.get<Order>(`order:${id}`))!;
+}
+
+async function seatsLeft(): Promise<number> {
   return Number(await r.get(INV_KEY));
 }
 
-function attemptKey(cookie: string, attemptId: string) {
-  return `booking_attempt:${hashGuestCredential(cookie.split("=")[1])}:${attemptId}`;
+async function paymentRows(): Promise<unknown[]> {
+  return [...(await adminDb()`select * from conticx.payment_order order by order_id`)];
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+function ownerOf(cookie: string): string {
+  return hashGuestCredential(cookie.split("=")[1]);
+}
 
-// A promise plus its resolver, for deterministic barriers.
-function deferred<T = void>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => (resolve = r));
+function createKeys(): (string | null)[] {
+  return getFake().createCalls().map((c) => c.idempotencyKey);
+}
+
+// A promise and its resolver, to stop a request at an exact point.
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
   return { promise, resolve };
 }
 
-// A provider rejection that is NOT the documented duplicate (HE_01): an
-// authentication error, as a retry after a key change could see.
-const AUTH_REJECTION = {
-  status: 401,
-  body: { error: { type: "invalid_request_error", code: "IR_01", message: "API key not provided or invalid" } },
-};
+// Answers the next create request with a refusal of our choice. `forward`
+// first lets Stripe make the payment, `until` holds the refusal back.
+function refuseNextCreate(options: { forward: boolean; arrived?: () => void; until?: Promise<void> }): () => void {
+  const previous = globalThis.fetch;
+  let used = false;
+  globalThis.fetch = async (input, init) => {
+    const isCreate = String(input).endsWith("/v1/payment_intents") && init?.method === "POST";
+    if (used || !isCreate) return previous(input, init);
+    used = true;
+    if (options.forward) await previous(input, init);
+    options.arrived?.();
+    await options.until;
+    return Response.json(
+      { error: { type: "invalid_request_error", message: "Invalid API Key provided" } },
+      { status: 401 }
+    );
+  };
+  return () => {
+    globalThis.fetch = previous;
+  };
+}
 
-const ATTACH_SCRIPT = "ORDER['PAYMENTID'] = PAYMENTID";
-
-describe("[regression] one booking attempt → one owned order and reservation", () => {
-  it("collapses concurrent identical submissions into one order, index entry, decrement, and payment", async () => {
+describe("one booking attempt, one order", () => {
+  it("turns six identical requests at once into one order, one hold and one payment", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
 
@@ -95,33 +112,37 @@ describe("[regression] one booking attempt → one owned order and reservation",
     const all = await orders();
     expect(all).toHaveLength(1);
     expect(await r.zcard(`guest_orders:${all[0].ownerHash}`)).toBe(1);
-    expect(await inventory()).toBe(8);
+    expect(await seatsLeft()).toBe(8);
     expect(await r.zcard("pending_holds")).toBe(1);
     expect(getFake().allPayments()).toHaveLength(1);
-    expect(getFake().allPayments()[0].payment_id).toBe(all[0].paymentRequestId);
+    expect(new Set(createKeys()).size).toBe(1);
+    expect(await paymentRows()).toHaveLength(1);
 
-    // A follow-up retry of the same attempt is ready, still one of everything.
+    // One more retry is ready, and there is still one of everything.
     const again = await book(guest, attemptId, 2);
     expect(again.status).toBe(200);
     expect((await bodyOf(again)).orderId).toBe(all[0].id);
     expect(await orders()).toHaveLength(1);
+    const [payment] = getFake().allPayments();
     expect(getFake().allPayments()).toHaveLength(1);
+    expect((await storedOrder(all[0].id)).paymentId).toBe(payment.id);
+    expect((await readPaymentOrder(all[0].id))?.paymentId).toBe(payment.id);
   });
 
-  it("replays after a lost HTTP response: same order, hold, pricing, payment; nothing new", async () => {
+  it("gives a retry after a lost answer the same order, hold, price and payment", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
     const first = await bodyOf(await book(guest, attemptId, 2));
     const original = (await orders())[0];
     const creates = getFake().createCalls().length;
-    await sleep(25); // a later retry, e.g. after a reload
+    // The retry comes a minute later, so a new hold would be visible.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
 
     const res = await book(guest, attemptId, 2);
-    const replay = await bodyOf(res);
 
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
-    expect(replay).toMatchObject({
+    expect(await bodyOf(res)).toMatchObject({
       code: "ready",
       replayed: true,
       orderId: original.id,
@@ -130,360 +151,439 @@ describe("[regression] one booking attempt → one owned order and reservation",
       feeCents: original.feeCents,
       clientSecret: first.clientSecret,
     });
-    const stored = (await orders())[0];
-    expect(stored).toEqual(original); // createdAt, hold, pricing, payment untouched
-    expect(stored.paymentId).toBe(original.paymentRequestId);
+    expect(await orders()).toEqual([original]);
     expect(getFake().createCalls()).toHaveLength(creates);
-    expect(await inventory()).toBe(8);
+    expect(await seatsLeft()).toBe(8);
   });
 
-  it("refuses the same attempt with changed inputs, changing nothing", async () => {
+  it("charges the server's price, whatever the browser sends", async () => {
+    const res = await book(await newGuest(), randomUUID(), 2, {
+      amountCents: 1,
+      unitPriceCents: 1,
+      feeCents: 0,
+      currency: "JPY",
+    });
+    const body = await bodyOf(res);
+    const price = getEvent("midnight-parade")!.tiers.find((t) => t.name === "VIP")!.priceCents;
+    const total = price * 2 + Math.round(price * 2 * 0.1);
+
+    expect(res.status).toBe(200);
+    expect(body.amountCents).toBe(total);
+    expect(getFake().allPayments()[0]).toMatchObject({ amount: total, currency: "usd" });
+    expect((await readPaymentOrder(String(body.orderId)))?.amountCents).toBe(total);
+  });
+
+  it("refuses the same attempt with other tickets and changes nothing", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
     await book(guest, attemptId, 2);
     const before = await snapshotRedis(r);
+    const rows = await paymentRows();
     const calls = getFake().calls.length;
 
     for (const extra of [{ quantity: 3 }, { tierName: "GA" }, { eventId: "neon-nights", tierName: "GA" }]) {
-      const res = await createOrderRoute(orderRequest(guest, { ...VIP, quantity: 2, attemptId, ...extra }));
+      const res = await book(guest, attemptId, 2, extra);
       expect(res.status).toBe(409);
       expect((await bodyOf(res)).code).toBe("attempt_conflict");
     }
 
     expect(await snapshotRedis(r)).toBe(before);
+    expect(await paymentRows()).toEqual(rows);
     expect(getFake().calls.length).toBe(calls);
   });
 
-  it("keeps attempts per guest: another guest's identical id neither finds nor claims the order", async () => {
+  it("keeps attempts apart per guest: the same id from someone else finds nothing", async () => {
     const guestA = await newGuest();
     const guestB = await newGuest();
     const attemptId = randomUUID();
-    const a = await bodyOf(await book(guestA, attemptId, 1));
-    const aAttempt = await r.get(attemptKey(guestA, attemptId));
+    const attemptOfA = `booking_attempt:${ownerOf(guestA)}:${attemptId}`;
+    const a = await bodyOf(await book(guestA, attemptId));
+    const recordOfA = await r.get(attemptOfA);
 
-    const resB = await book(guestB, attemptId, 1);
+    const resB = await book(guestB, attemptId);
     const b = await bodyOf(resB);
 
-    // B got its OWN independent booking — never A's order, secret, or hold.
+    // B gets a booking of its own, never A's order, secret or hold.
     expect(resB.status).toBe(200);
     expect(b.orderId).not.toBe(a.orderId);
     expect(b.clientSecret).not.toBe(a.clientSecret);
-    expect(await r.get(attemptKey(guestA, attemptId))).toEqual(aAttempt);
+    expect(await r.get(attemptOfA)).toEqual(recordOfA);
     const readA = await readOrderRoute(guestRequest(`/api/orders/${a.orderId}`, { cookie: guestB }), {
       params: Promise.resolve({ id: String(a.orderId) }),
     });
     expect(readA.status).toBe(404);
-    const owners = new Set((await orders()).map((o) => o.ownerHash));
-    expect(owners.size).toBe(2);
+    expect(new Set((await orders()).map((o) => o.ownerHash)).size).toBe(2);
   });
 
-  it("books deliberately separate identical attempts separately", async () => {
+  it("books two separate attempts separately", async () => {
     const guest = await newGuest();
-    const first = await bodyOf(await book(guest, randomUUID(), 1));
-    const second = await bodyOf(await book(guest, randomUUID(), 1));
+    const first = await bodyOf(await book(guest, randomUUID()));
+    const second = await bodyOf(await book(guest, randomUUID()));
 
     expect(first.orderId).not.toBe(second.orderId);
     expect(await orders()).toHaveLength(2);
     expect(getFake().allPayments()).toHaveLength(2);
-    expect(await inventory()).toBe(8);
+    expect(new Set(createKeys()).size).toBe(2);
+    expect(await seatsLeft()).toBe(8);
   });
+});
 
-  it("resumes a reserved order whose process stopped before payment creation", async () => {
+describe("a booking that stopped halfway", () => {
+  it.each(["before", "after"])("carries on when it stopped %s the order was written to Postgres", async (when) => {
     const guest = await newGuest();
     const attemptId = randomUUID();
-    const ownerHash = hashGuestCredential(guest.split("=")[1]);
-    // Reserve exactly as the route would, then "crash" before the provider call.
-    const reserved = makeOrder({ ownerHash, attemptId, quantity: 1, paymentRequestId: newPaymentRequestId() });
+    const reserved = makeOrder({ ownerHash: ownerOf(guest), attemptId });
     expect((await reserveBookingAttempt(reserved, 10)).result).toBe("created");
+    if (when === "after") expect(await openPaymentOrder(reserved)).toBe("open");
     expect(getFake().createCalls()).toHaveLength(0);
 
-    const res = await book(guest, attemptId, 1);
+    const res = await book(guest, attemptId);
     const body = await bodyOf(res);
 
     expect(res.status).toBe(200);
     expect(body.orderId).toBe(reserved.id);
     expect(body.holdExpiresAt).toBe(reserved.holdExpiresAt);
-    const creates = getFake().createCalls();
-    expect(creates).toHaveLength(1);
-    expect((creates[0].body as { payment_id: string }).payment_id).toBe(reserved.paymentRequestId);
-    expect((await r.get<Order>(`order:${reserved.id}`))!.paymentId).toBe(reserved.paymentRequestId);
-    expect(await inventory()).toBe(9);
+    expect(getFake().createCalls()).toHaveLength(1);
+    const [payment] = getFake().allPayments();
+    expect(payment.metadata.order_id).toBe(reserved.id);
+    expect((await storedOrder(reserved.id)).paymentId).toBe(payment.id);
+    expect(await paymentRows()).toHaveLength(1);
+    expect(await seatsLeft()).toBe(9);
   });
-});
 
-describe("[regression] payment creation under uncertain outcomes", () => {
-  it("provider created it but the response was lost: retains, flags, then adopts by id — one payment", async () => {
-    process.env.HYPERSWITCH_TIMEOUT_MS = "300";
-    getFake().createResponseDelayMs = 800; // stored at once, answered too late
+  it("finds its payment again when Stripe's answer got lost", async () => {
+    process.env.STRIPE_TIMEOUT_MS = "300";
+    const answer = deferred();
+    getFake().createGates.push({ response: answer.promise });
     const guest = await newGuest();
     const attemptId = randomUUID();
 
-    const res = await book(guest, attemptId, 1);
+    const res = await book(guest, attemptId);
     const body = await bodyOf(res);
     const order = (await orders())[0];
 
     expect(res.status).toBe(202);
     expect(body.code).toBe("processing");
-    expect(order.status).toBe("pending");
+    expect(body).not.toHaveProperty("clientSecret");
+    expect(getFake().allPayments()).toHaveLength(1); // Stripe did make it
+    expect(order).toMatchObject({ status: "pending" });
     expect(order.paymentId).toBeUndefined();
-    expect(await inventory()).toBe(9); // reservation kept
-    expect((await getReconciliationFlag(order.id))?.reason).toBe("payment_create_uncertain_transport");
-    expect(getFake().getPayment(order.paymentRequestId!)).toBeDefined(); // it DID get created
+    // The seat stays held, and the hold stays listed so expiry can settle it.
+    expect(await seatsLeft()).toBe(9);
+    expect(await r.zscore("pending_holds", order.id)).toBe(order.holdExpiresAt);
 
-    await sleep(600); // let the slow response finish
-    getFake().createResponseDelayMs = 0;
-    const retry = await book(guest, attemptId, 1);
+    const retry = await book(guest, attemptId);
+    answer.resolve();
 
     expect(retry.status).toBe(200);
     expect((await bodyOf(retry)).orderId).toBe(order.id);
     expect(getFake().allPayments()).toHaveLength(1);
-    expect(getFake().createCalls()).toHaveLength(1); // retrieved, not re-created
-    expect((await r.get<Order>(`order:${order.id}`))!.paymentId).toBe(order.paymentRequestId);
-    expect(await inventory()).toBe(9);
+    const keys = createKeys();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect((await storedOrder(order.id)).paymentId).toBe(getFake().allPayments()[0].id);
+    expect(await seatsLeft()).toBe(9);
   });
 
-  it("provider answered 500 after creating it: retry adopts the same payment", async () => {
-    getFake().createFailsAfterInsert = true;
+  it("makes the payment on a retry when the first request never reached Stripe", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
-
-    expect((await book(guest, attemptId)).status).toBe(202);
-    getFake().createFailsAfterInsert = false;
-    const retry = await book(guest, attemptId);
-
-    expect(retry.status).toBe(200);
-    expect(getFake().allPayments()).toHaveLength(1);
-    expect(getFake().createCalls()).toHaveLength(1);
-  });
-
-  it("the create never reached the provider: retry creates under the SAME id", async () => {
-    const guest = await newGuest();
-    const attemptId = randomUUID();
-    const restore = rejectRequests((url) => url.endsWith("/payments"));
+    const restore = rejectRequests((url) => url.endsWith("/v1/payment_intents"));
     const res = await book(guest, attemptId);
     restore();
     const order = (await orders())[0];
 
     expect(res.status).toBe(202);
     expect(getFake().allPayments()).toHaveLength(0);
-    expect(await inventory()).toBe(9);
+    expect(await seatsLeft()).toBe(9);
+    // No answer proves nothing, so the repeat key must not change.
+    expect((await readPaymentOrder(order.id))?.createTry).toBe(1);
 
     const retry = await book(guest, attemptId);
     expect(retry.status).toBe(200);
-    const created = getFake().createCalls();
-    expect(created).toHaveLength(1);
-    expect((created[0].body as { payment_id: string }).payment_id).toBe(order.paymentRequestId);
+    expect((await bodyOf(retry)).orderId).toBe(order.id);
+    expect(getFake().createCalls()).toHaveLength(1);
+    expect(getFake().allPayments()).toHaveLength(1);
+    expect(await seatsLeft()).toBe(9);
   });
 
-  it("provider created it but the local association failed: retry adopts it, never a second payment", async () => {
-    // With Redis failing, the lease release can fail too; the lease then
-    // lapses after its TTL (shortened here) and the retry resolves by id.
-    process.env.BOOKING_PAYMENT_LEASE_MS = "200";
+  it("hands out no secret when Postgres can't save the payment id, and the same payment later", async () => {
+    const arrived = deferred();
+    const answer = deferred();
+    getFake().createGates.push({ arrived: arrived.resolve, response: answer.promise });
     const guest = await newGuest();
     const attemptId = randomUUID();
-    const restore = failRedisCommand((body) => body.includes("ORDER['PAYMENTID'] = PAYMENTID"));
+    const url = process.env.DATABASE_URL;
+
+    const running = book(guest, attemptId);
+    await arrived.promise;
+    await closeDb();
+    process.env.DATABASE_URL = "postgres://conticx_app_test:wrong@127.0.0.1:1/conticx_test";
+    try {
+      answer.resolve();
+      const res = await running;
+      expect(res.status).toBe(202);
+      expect(await res.text()).not.toContain("_secret_");
+    } finally {
+      await closeDb();
+      process.env.DATABASE_URL = url;
+    }
+    const order = (await orders())[0];
+    expect(order.paymentId).toBeUndefined();
+    expect(await seatsLeft()).toBe(9);
+
+    const retry = await book(guest, attemptId);
+    expect(retry.status).toBe(200);
+    expect(getFake().allPayments()).toHaveLength(1);
+    expect((await readPaymentOrder(order.id))?.paymentId).toBe(getFake().allPayments()[0].id);
+  });
+
+  it("uses the saved payment when it stopped between Postgres and Redis", async () => {
+    const guest = await newGuest();
+    const attemptId = randomUUID();
+    const restore = failRedisCommand((body) => body.includes(ATTACH_SCRIPT));
     const res = await book(guest, attemptId);
     restore();
     const order = (await orders())[0];
+    const [payment] = getFake().allPayments();
 
     expect(res.status).toBe(202);
+    expect(await res.text()).not.toContain("_secret_");
     expect(order.paymentId).toBeUndefined();
-    expect(getFake().allPayments()).toHaveLength(1);
-    expect(await inventory()).toBe(9);
+    expect((await readPaymentOrder(order.id))?.paymentId).toBe(payment.id);
+    expect(await seatsLeft()).toBe(9);
 
-    await sleep(250);
     const retry = await book(guest, attemptId);
     expect(retry.status).toBe(200);
     expect(getFake().allPayments()).toHaveLength(1);
-    expect(getFake().createCalls()).toHaveLength(1);
-    expect((await r.get<Order>(`order:${order.id}`))!.paymentId).toBe(order.paymentRequestId);
+    expect(getFake().createCalls()).toHaveLength(1); // read again, not made again
+    expect((await storedOrder(order.id)).paymentId).toBe(payment.id);
+    expect(await seatsLeft()).toBe(9);
   });
 
-  it("a non-duplicate refusal keeps the reservation and flags it; a later retry uses the same id", async () => {
-    getFake().createRejection = {
-      status: 422,
-      body: { error: { type: "invalid_request_error", code: "IR_05", message: "unprocessable" } },
-    };
+  it("keeps the seats when Stripe refuses the request, flags it, and lets a retry through", async () => {
+    getFake().createRefusal = { status: 400, code: "parameter_invalid_integer" };
     const guest = await newGuest();
     const attemptId = randomUUID();
 
     const res = await book(guest, attemptId, 2);
     expect(res.status).toBe(502);
-    expect(await bodyOf(res)).toMatchObject({ code: "payment_setup_failed", held: true });
+    const body = await bodyOf(res);
+    expect(body).toMatchObject({ code: "payment_setup_failed", held: true });
+    // Stripe's own words stay on the server.
+    expect(JSON.stringify(body)).not.toMatch(/parameter_invalid_integer|fake stripe/);
     const order = (await orders())[0];
-    expect(order.status).toBe("pending"); // not failed
-    expect(await inventory()).toBe(8); // not released
-    expect((await getReconciliationFlag(order.id))?.reason).toBe("payment_create_rejected_422_IR_05");
+    expect(order.status).toBe("pending");
+    expect(await seatsLeft()).toBe(8);
+    expect(await r.zscore("pending_holds", order.id)).toBe(order.holdExpiresAt);
+    expect((await getReconciliationFlag(order.id))?.reason).toBe(
+      "payment_create_refused_400_parameter_invalid_integer"
+    );
 
-    getFake().createRejection = null;
+    getFake().createRefusal = null;
     const retry = await book(guest, attemptId, 2);
     expect(retry.status).toBe(200);
     expect((await bodyOf(retry)).orderId).toBe(order.id);
     expect(await orders()).toHaveLength(1);
     expect(getFake().allPayments()).toHaveLength(1);
-    expect(getFake().allPayments()[0].payment_id).toBe(order.paymentRequestId);
-    expect(await inventory()).toBe(8);
+    expect(new Set(createKeys()).size).toBe(1);
+    expect(await seatsLeft()).toBe(8);
   });
 });
 
-describe("[regression] concurrent and stale payment workers", () => {
-  it("a retry during an in-flight creation answers processing without a provider call", async () => {
-    getFake().createResponseDelayMs = 400;
+describe("two requests for one attempt that overlap", () => {
+  it("answers processing while the repeat key is still in use, and makes no second payment", async () => {
+    const arrived = deferred();
+    const store = deferred();
+    getFake().createGates.push({ arrived: arrived.resolve, beforeStore: store.promise });
     const guest = await newGuest();
     const attemptId = randomUUID();
 
     const first = book(guest, attemptId);
-    await sleep(150); // the first request holds the lease, mid-create
-    const callsBefore = getFake().calls.length;
-    const during = await book(guest, attemptId);
+    await arrived.promise;
+    const during = await book(guest, attemptId); // Stripe answers 409
 
     expect(during.status).toBe(202);
-    expect(getFake().calls.length).toBe(callsBefore); // no read, no create
+    expect((await bodyOf(during)).code).toBe("processing");
+    expect(getFake().allPayments()).toHaveLength(0);
+    const order = (await orders())[0];
+    // A key in use is not an error of the order: no new key, no flag.
+    expect((await readPaymentOrder(order.id))?.createTry).toBe(1);
+    expect(await getReconciliationFlag(order.id)).toBeNull();
+
+    store.resolve();
     expect((await first).status).toBe(200);
     expect(getFake().allPayments()).toHaveLength(1);
+    expect(await seatsLeft()).toBe(9);
   });
 
-  it("a stale worker that resumes after another progressed the payment changes nothing", async () => {
-    process.env.BOOKING_PAYMENT_LEASE_MS = "100";
-    getFake().createResponseDelayMs = 600; // worker A is slow to hear back
+  it("changes nothing when a slow request wakes up after a faster one finished", async () => {
+    const arrived = deferred();
+    const answer = deferred();
+    getFake().createGates.push({ arrived: arrived.resolve, response: answer.promise });
     const guest = await newGuest();
     const attemptId = randomUUID();
 
-    const workerA = book(guest, attemptId);
-    await sleep(250); // A's lease has lapsed; B claims and finishes first
-    const workerB = await book(guest, attemptId);
-    expect(workerB.status).toBe(200);
-    const afterB = (await orders())[0];
-    expect(afterB.paymentId).toBe(afterB.paymentRequestId);
+    const slow = book(guest, attemptId);
+    await arrived.promise;
+    const fast = await book(guest, attemptId);
+    expect(fast.status).toBe(200);
+    const afterFast = await orders();
+    const rows = await paymentRows();
+    expect(afterFast[0].paymentId).toBe(getFake().allPayments()[0].id);
 
-    const resA = await workerA; // A's (late) success for the SAME id
-    expect(resA.status).toBe(200);
-    expect((await orders())[0]).toEqual(afterB); // attach was a no-op
+    answer.resolve();
+    const late = await slow;
+    expect(late.status).toBe(200);
+    expect((await bodyOf(late)).clientSecret).toBe((await bodyOf(fast)).clientSecret);
+    expect(await orders()).toEqual(afterFast);
+    expect(await paymentRows()).toEqual(rows);
     expect(getFake().allPayments()).toHaveLength(1);
-    expect(getFake().createCalls()).toHaveLength(1); // B retrieved; it never re-created
-    expect(await inventory()).toBe(9);
+    expect(await seatsLeft()).toBe(9);
   });
 
-  it("a stale definitive rejection cannot fail an order whose payment is attached", async () => {
+  it("does not let a late refusal fail an order whose payment is saved", async () => {
     const order = makeOrder({ quantity: 2 });
     await reserveBookingAttempt(order, 10);
-    expect(await attachPaymentId(order.id, order.paymentRequestId!)).toBe("ok");
+    expect(await attachPaymentId(order.id, "pi_saved")).toBe("ok");
     const before = await snapshotRedis(r);
 
-    const result = await transitionOrder(order.id, "pending", "failed", true, { requireNoPaymentId: true });
-
-    expect(result).toBe("has_payment");
+    expect(await transitionOrder(order.id, "pending", "failed", true, { requireNoPaymentId: true })).toBe(
+      "has_payment"
+    );
     expect(await snapshotRedis(r)).toBe(before);
   });
-});
 
-describe("[regression] rejections inside the pre-association window (deterministic)", () => {
-  it("a stale worker's rejection cannot fail the order while another worker is about to bind the payment", async () => {
+  it("keeps the seats when one request is refused just before another saves the payment", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
-    const aArrived = deferred();
-    const aResponse = deferred<{ status: number; body: unknown }>();
-    // Worker A's create reaches the provider, which STORES the payment under
-    // the saved id, and A's response is held.
-    getFake().createGates.push({ arrived: aArrived.resolve, response: aResponse.promise });
-    const workerA = book(guest, attemptId, 2);
-    await aArrived.promise;
-    const order = (await orders())[0];
-
-    // A's lease lapses / ownership changes.
-    await r.del(`payment_create_lease:${order.id}`);
-
-    // Worker B retries, finds the payment by id, and is held just before it
-    // writes the local association.
-    const bAtAttach = deferred();
-    const releaseAttach = deferred();
-    const restore = beforeRedisCommandOnce((body) => body.includes(ATTACH_SCRIPT), async () => {
-      bAtAttach.resolve();
-      await releaseAttach.promise;
+    const refusedArrived = deferred();
+    const letRefusalGo = deferred();
+    const restoreCreate = refuseNextCreate({
+      forward: true,
+      arrived: refusedArrived.resolve,
+      until: letRefusalGo.promise,
     });
-    const workerB = book(guest, attemptId, 2);
-    await bAtAttach.promise;
+    const refused = book(guest, attemptId, 2);
+    await refusedArrived.promise;
+    const order = (await orders())[0];
 
-    // Stale worker A now returns a non-duplicate rejection.
-    aResponse.resolve(AUTH_REJECTION);
-    const resA = await workerA;
+    // The second request stops right before it copies the payment id to Redis.
+    const atAttach = deferred();
+    const letAttachGo = deferred();
+    const restoreAttach = beforeRedisCommandOnce((body) => body.includes(ATTACH_SCRIPT), async () => {
+      atAttach.resolve();
+      await letAttachGo.promise;
+    });
+    const other = book(guest, attemptId, 2);
+    await atAttach.promise;
 
-    // It changes nothing: still pending, seats held, nothing released.
-    const afterA = (await r.get<Order>(`order:${order.id}`))!;
-    expect(resA.status).toBe(502);
-    expect(afterA.status).toBe("pending");
-    expect(afterA.paymentId).toBeUndefined();
-    expect(await inventory()).toBe(8);
-    expect((await getReconciliationFlag(order.id))?.reason).toMatch(/^payment_create_rejected/);
+    letRefusalGo.resolve();
+    expect((await refused).status).toBe(502);
+    const between = await storedOrder(order.id);
+    expect(between.status).toBe("pending");
+    expect(between.paymentId).toBeUndefined();
+    expect(await seatsLeft()).toBe(8);
+    expect((await getReconciliationFlag(order.id))?.reason).toMatch(/^payment_create_refused_401/);
 
-    // B then binds the existing payment — no new reservation or payment.
-    releaseAttach.resolve();
-    const resB = await workerB;
-    restore();
-    expect(resB.status).toBe(200);
-    const final = (await r.get<Order>(`order:${order.id}`))!;
-    expect(final.status).toBe("pending");
-    expect(final.paymentId).toBe(order.paymentRequestId);
-    expect(await inventory()).toBe(8);
+    letAttachGo.resolve();
+    const res = await other;
+    restoreAttach();
+    restoreCreate();
+    expect(res.status).toBe(200);
+    expect(await storedOrder(order.id)).toMatchObject({
+      status: "pending",
+      paymentId: getFake().allPayments()[0].id,
+    });
+    expect(await seatsLeft()).toBe(8);
     expect(await orders()).toHaveLength(1);
     expect(getFake().allPayments()).toHaveLength(1);
   });
 
-  it("a rejection on a later retry cannot release seats while an earlier create may still land", async () => {
+  it("keeps the seats when a retry is refused while the first request may still succeed", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
-    const aArrived = deferred();
-    const aStore = deferred();
-    // Worker A's create is in flight at the provider but NOT stored yet.
-    getFake().createGates.push({ arrived: aArrived.resolve, beforeStore: aStore.promise });
-    // Worker B's create (the retry) is refused without storing anything.
-    getFake().createGates.push({ skipStore: true, response: Promise.resolve(AUTH_REJECTION) });
-
-    const workerA = book(guest, attemptId);
-    await aArrived.promise;
+    const arrived = deferred();
+    const store = deferred();
+    getFake().createGates.push({ arrived: arrived.resolve, beforeStore: store.promise });
+    const first = book(guest, attemptId);
+    await arrived.promise;
     const order = (await orders())[0];
-    await r.del(`payment_create_lease:${order.id}`);
 
-    // B: GET by id is not-found (A has not stored yet), so B creates and is
-    // rejected. That proves nothing about A's request.
-    const resB = await book(guest, attemptId);
-    expect(resB.status).toBe(502);
-    const afterB = (await r.get<Order>(`order:${order.id}`))!;
-    expect(afterB.status).toBe("pending");
-    expect(await inventory()).toBe(9);
-    expect((await getReconciliationFlag(order.id))?.reason).toMatch(/^payment_create_rejected/);
+    const restore = refuseNextCreate({ forward: false });
+    const retry = await book(guest, attemptId);
+    restore();
+    expect(retry.status).toBe(502);
+    expect((await storedOrder(order.id)).status).toBe("pending");
+    expect(await seatsLeft()).toBe(9);
+    expect((await getReconciliationFlag(order.id))?.reason).toMatch(/^payment_create_refused_401/);
 
-    // A's create then lands and is bound to the still-held order.
-    aStore.resolve();
-    const resA = await workerA;
-    expect(resA.status).toBe(200);
-    const final = (await r.get<Order>(`order:${order.id}`))!;
-    expect(final.status).toBe("pending");
-    expect(final.paymentId).toBe(order.paymentRequestId);
-    expect(await inventory()).toBe(9);
+    store.resolve();
+    expect((await first).status).toBe(200);
+    expect(await storedOrder(order.id)).toMatchObject({
+      status: "pending",
+      paymentId: getFake().allPayments()[0].id,
+    });
+    expect(await seatsLeft()).toBe(9);
     expect(getFake().allPayments()).toHaveLength(1);
     expect(await orders()).toHaveLength(1);
-  });
-
-  it("a stale lease holder cannot release the current holder's lease", async () => {
-    const orderId = randomUUID();
-    const tokenA = await claimPaymentLease(orderId, 60_000);
-    expect(tokenA).not.toBeNull();
-    await r.del(`payment_create_lease:${orderId}`); // A's lease lapsed
-    const tokenB = await claimPaymentLease(orderId, 60_000);
-    expect(tokenB).not.toBeNull();
-
-    await releasePaymentLease(orderId, tokenA!); // stale release
-    expect(await r.get(`payment_create_lease:${orderId}`)).toBe(tokenB);
-    expect(await claimPaymentLease(orderId, 60_000)).toBeNull(); // B still holds it
-
-    await releasePaymentLease(orderId, tokenB!);
-    expect(await r.exists(`payment_create_lease:${orderId}`)).toBe(0);
   });
 });
 
-describe("[regression] closed attempts and malformed state", () => {
-  it("replaying a paid attempt reserves and creates nothing", async () => {
+describe("coming back to checkout after something happened at Stripe", () => {
+  it("offers the same payment again after a declined card, seats still held", async () => {
+    const guest = await newGuest();
+    const attemptId = randomUUID();
+    const first = await bodyOf(await book(guest, attemptId, 2));
+    const [payment] = getFake().allPayments();
+    getFake().pay(payment.id, "declined");
+
+    const res = await book(guest, attemptId, 2);
+
+    expect(res.status).toBe(200);
+    expect(await bodyOf(res)).toMatchObject({ code: "ready", clientSecret: first.clientSecret });
+    expect((await storedOrder(String(first.orderId))).status).toBe("pending");
+    expect(await seatsLeft()).toBe(8);
+    expect(getFake().createCalls()).toHaveLength(1);
+  });
+
+  it("closes the attempt and frees the seats once when the payment was canceled", async () => {
+    const guest = await newGuest();
+    const attemptId = randomUUID();
+    await book(guest, attemptId, 2);
+    getFake().allPayments()[0].status = "canceled";
+
+    for (let i = 0; i < 2; i++) {
+      const res = await book(guest, attemptId, 2);
+      expect(res.status).toBe(409);
+      const body = await bodyOf(res);
+      expect(body).toMatchObject({ code: "attempt_closed", orderStatus: "expired" });
+      expect(body).not.toHaveProperty("clientSecret");
+      expect(await seatsLeft()).toBe(10);
+    }
+    expect(getFake().createCalls()).toHaveLength(1);
+  });
+
+  it("shows no card form when the payment already went through", async () => {
+    const guest = await newGuest();
+    const attemptId = randomUUID();
+    const { orderId } = await bodyOf(await book(guest, attemptId));
+    getFake().pay(getFake().allPayments()[0].id);
+
+    const res = await book(guest, attemptId);
+
+    expect(res.status).toBe(409);
+    const body = await bodyOf(res);
+    expect(body).toMatchObject({ code: "attempt_closed", orderStatus: "succeeded" });
+    expect(body).not.toHaveProperty("clientSecret");
+    expect((await storedOrder(String(orderId))).status).toBe("succeeded");
+    expect(await seatsLeft()).toBe(9);
+  });
+});
+
+describe("closed attempts and bad input", () => {
+  it("does nothing when a paid attempt is sent again", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
     const first = await bodyOf(await book(guest, attemptId));
@@ -499,13 +599,11 @@ describe("[regression] closed attempts and malformed state", () => {
     expect(getFake().calls.length).toBe(calls);
   });
 
-  it("replaying an attempt whose hold lapsed does not create a payment or a new booking", async () => {
+  it("makes no payment and no new booking when the hold already ran out", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
-    const ownerHash = hashGuestCredential(guest.split("=")[1]);
-    const reserved = makeOrder({ ownerHash, attemptId, holdExpiresAt: Date.now() + 50 });
-    await reserveBookingAttempt(reserved, 10);
-    await sleep(80);
+    const reserved = makeOrder({ ownerHash: ownerOf(guest), attemptId, holdExpiresAt: Date.now() - 1000 });
+    expect((await reserveBookingAttempt(reserved, 10)).result).toBe("created");
 
     const replay = await book(guest, attemptId);
 
@@ -513,9 +611,10 @@ describe("[regression] closed attempts and malformed state", () => {
     expect(await bodyOf(replay)).toMatchObject({ code: "attempt_closed", orderStatus: "expired" });
     expect(getFake().createCalls()).toHaveLength(0);
     expect(await orders()).toHaveLength(1);
+    expect(await seatsLeft()).toBe(10);
   });
 
-  it("a wrong-type attempt record makes the reservation fail before any write", async () => {
+  it("reserves nothing when the attempt record has the wrong type", async () => {
     const order = makeOrder();
     await r.hset(`booking_attempt:${order.ownerHash}:${order.attemptId}`, { not: "a string" });
     const before = await snapshotRedis(r);
@@ -527,20 +626,19 @@ describe("[regression] closed attempts and malformed state", () => {
     expect(await r.zscore("pending_holds", order.id)).toBeNull();
   });
 
-  it("refuses an order without a well-formed attempt or payment identity", async () => {
+  it("refuses an order without a proper attempt id or show date", async () => {
     for (const overrides of [
       { attemptId: undefined },
       { attemptId: "not-a-uuid" },
-      { paymentRequestId: undefined },
-      { paymentRequestId: "pay_short" },
-      { paymentRequestId: "PAY_" + "a".repeat(26) },
+      { eventDate: undefined },
+      { eventDate: "" },
     ]) {
       expect((await reserveBookingAttempt(makeOrder(overrides), 10)).result).toBe("error");
     }
     expect(await r.keys("*")).toEqual([]);
   });
 
-  it("rejects a booking request without a valid attempt id before any work", async () => {
+  it("refuses a request without a valid attempt id before any work", async () => {
     const guest = await newGuest();
     const before = await snapshotRedis(r);
     for (const attemptId of [undefined, "", "abc", randomUUID().toUpperCase()]) {
@@ -550,6 +648,7 @@ describe("[regression] closed attempts and malformed state", () => {
       expect(res.status).toBe(400);
     }
     expect(await snapshotRedis(r)).toBe(before);
+    expect(await paymentRows()).toEqual([]);
     expect(getFake().calls).toHaveLength(0);
   });
 });

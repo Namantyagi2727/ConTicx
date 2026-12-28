@@ -6,21 +6,13 @@ import { getFake } from "../setup/integration";
 import { makeTestRedis } from "../helpers/redis";
 import { createOwnedOrder, guestRequest } from "../helpers/guest";
 
-// REGRESSION — the guest-facing status refresh reconciles with the SAME
-// binding and outcome policy as the webhook and lazy expiry (Phase 1B.3),
-// now through the order-scoped GET /api/orders/[id]/status (Phase 1B.4)
-// instead of the retired public GET /api/payments/[id]. The provider payment
-// id comes from the OWNED stored order, never from the client, so a retryable
-// failed payment is retained and a payment whose metadata merely names the
-// order cannot bind to it. As with the old route, an already-terminal owned
-// order is still reconciled: its state and inventory stay put and a
-// conflicting authoritative outcome is recorded. Authorization of the caller
-// (an unauthorized poll makes no provider call and changes nothing) is
-// covered in guest-authorization.regression.test.ts.
+// The buyer's status refresh follows the same binding and outcome rules as
+// Stripe's messages and hold expiry. The payment id comes from the stored,
+// owned order, never from the browser. A finished order is still compared with
+// Stripe: its state and seat stay put and a contradiction is recorded. Who may
+// call this is covered in guest-authorization.regression.test.ts.
 
-const EVENT_ID = "midnight-parade";
-const TIER = "VIP";
-const INV_KEY = `inventory:${EVENT_ID}:${TIER}`;
+const INV_KEY = "inventory:midnight-parade:VIP";
 const r = makeTestRedis();
 
 function poll(orderId: string, cookie: string) {
@@ -39,43 +31,33 @@ async function counter(): Promise<number> {
 
 function paymentReads(): string[] {
   return getFake()
-    .calls.filter((c) => c.method === "GET" && c.path.startsWith("/payments/"))
+    .calls.filter((c) => c.method === "GET" && c.path.startsWith("/v1/payment_intents/"))
     .map((c) => c.path);
 }
 
 describe("[regression] order status refresh uses the shared reconciliation policy", () => {
-  it("retains (does not release) a retryable failed payment and flags it", async () => {
+  it("keeps the seat after a declined card, and shows paid once another card works", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
     const before = await counter();
-    getFake().manualRetryEnabled = true; // the profile allows confirming it again
-    getFake().getPayment(paymentId)!.status = "failed";
+    getFake().pay(paymentId, "declined");
 
     const res = await poll(orderId, cookie);
 
     expect(res.status).toBe(200);
     expect((await res.json()).status).toBe("pending"); // the order, not the payment
-    expect(await statusOf(orderId)).toBe("pending"); // not released
+    expect(await statusOf(orderId)).toBe("pending");
     expect(await counter()).toBe(before);
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("payment_failed_retryable");
-  });
+    expect(await getReconciliationFlag(orderId)).toBeNull(); // normal, nothing for a person
 
-  it("reports a declined, non-retryable payment as failed and releases its seat", async () => {
-    const { orderId, paymentId, cookie } = await createOwnedOrder();
-    const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "failed";
-
-    const res = await poll(orderId, cookie);
-
-    expect((await res.json()).status).toBe("failed");
-    expect(await statusOf(orderId)).toBe("failed");
-    expect(await counter()).toBe(afterReserve + 1);
-    expect(await getReconciliationFlag(orderId)).toBeNull();
+    getFake().pay(paymentId);
+    expect((await (await poll(orderId, cookie)).json()).status).toBe("succeeded");
+    expect(await counter()).toBe(before);
   });
 
   it("marks a verified, bound success paid without releasing", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
     const before = await counter();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
 
     const res = await poll(orderId, cookie);
 
@@ -84,73 +66,70 @@ describe("[regression] order status refresh uses the shared reconciliation polic
     expect(await counter()).toBe(before);
   });
 
-  it("releases a confirmed cancellation exactly once under repeated polling", async () => {
+  it("releases a confirmed cancellation exactly once under repeated and simultaneous polling", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
     const before = await counter();
-    getFake().getPayment(paymentId)!.status = "cancelled";
+    getFake().getPayment(paymentId)!.status = "canceled";
 
-    await poll(orderId, cookie);
-    await poll(orderId, cookie);
+    const res = await poll(orderId, cookie);
+    expect((await res.json()).status).toBe("expired");
+    await Promise.all([poll(orderId, cookie), poll(orderId, cookie)]);
 
-    expect(await statusOf(orderId)).toBe("failed");
+    expect(await statusOf(orderId)).toBe("expired");
     expect(await counter()).toBe(before + 1);
+    expect(await getReconciliationFlag(orderId)).toBeNull();
   });
 
   it("reads only the order's own payment: a rogue payment naming the order binds nothing", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
     const before = await counter();
-    getFake().seedPayment({
-      payment_id: "pay_rogue",
-      status: "succeeded",
-      amount: 11000,
-      currency: "USD",
-      metadata: { orderId },
-    });
+    getFake().seedPayment({ id: "pi_rogue", orderId, amount: 11000, status: "succeeded" });
     const reads0 = paymentReads().length;
 
     const res = await poll(orderId, cookie);
 
     expect(res.status).toBe(200);
-    expect(paymentReads().slice(reads0)).toEqual([`/payments/${paymentId}`]);
+    expect(paymentReads().slice(reads0)).toEqual([`/v1/payment_intents/${paymentId}`]);
     expect(await statusOf(orderId)).toBe("pending");
     expect(await counter()).toBe(before);
   });
 
-  it("applies the amount binding check: a mismatched success changes nothing", async () => {
+  it("applies the amount binding check: mismatched money gives no ticket and is flagged", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
-    getFake().getPayment(paymentId)!.amount = 1;
+    const before = await counter();
+    getFake().pay(paymentId).amount = 1;
 
-    await poll(orderId, cookie);
+    const res = await poll(orderId, cookie);
 
+    expect((await res.json()).status).toBe("pending");
     expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(before);
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("money_without_order_amount_mismatch");
   });
 
   it("records, rather than overwrites, a success conflicting with an owned terminal order", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
     await updateOrderStatus(orderId, "expired"); // already released locally
     const afterRelease = await counter();
-    getFake().getPayment(paymentId)!.status = "succeeded"; // late, authoritative
+    getFake().pay(paymentId); // late, authoritative
     const reads0 = paymentReads();
 
     const res = await poll(orderId, cookie);
 
-    // The provider WAS consulted, with the order's own payment id ...
-    expect(paymentReads().slice(reads0.length)).toEqual([`/payments/${paymentId}`]);
+    // Stripe WAS asked, with the order's own payment id ...
+    expect(paymentReads().slice(reads0.length)).toEqual([`/v1/payment_intents/${paymentId}`]);
     // ... but the terminal state and inventory are untouched (no ticket) ...
     expect((await res.json()).status).toBe("expired");
     expect(await statusOf(orderId)).toBe("expired");
     expect(await counter()).toBe(afterRelease);
     // ... and the conflict is recorded through the shared policy.
-    expect((await getReconciliationFlag(orderId))?.reason).toBe(
-      "conflict_succeeded_over_expired"
-    );
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("conflict_succeeded_over_expired");
     expect(await r.zscore("reconcile_needed", orderId)).not.toBeNull();
   });
 
   it("re-polling a settled owned order keeps it settled without a second effect", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
     await poll(orderId, cookie);
     const afterPaid = await counter();
 
@@ -161,7 +140,7 @@ describe("[regression] order status refresh uses the shared reconciliation polic
     expect(await getReconciliationFlag(orderId)).toBeNull();
   });
 
-  it("never puts a malformed stored payment id into a provider path", async () => {
+  it("never puts a malformed stored payment id into a Stripe path", async () => {
     const { orderId, cookie } = await createOwnedOrder();
     const stored = (await r.get<Order>(`order:${orderId}`))!;
     stored.paymentId = "../refunds?x=1";
@@ -175,8 +154,11 @@ describe("[regression] order status refresh uses the shared reconciliation polic
     expect(getFake().calls.length).toBe(calls);
   });
 
-  it("returns the stored view, without provider detail, when the provider fails", async () => {
-    const { orderId, cookie } = await createOwnedOrder();
+  it("returns the stored view, without provider detail, when Stripe fails", async () => {
+    // Canceled at Stripe, so a guess would free the seat.
+    const { orderId, paymentId, cookie } = await createOwnedOrder();
+    const before = await counter();
+    getFake().getPayment(paymentId)!.status = "canceled";
     getFake().getReturns500 = true;
 
     const res = await poll(orderId, cookie);
@@ -184,11 +166,13 @@ describe("[regression] order status refresh uses the shared reconciliation polic
 
     expect(res.status).toBe(200);
     expect(body.status).toBe("pending");
+    expect(await counter()).toBe(before);
     expect(Object.keys(body).sort()).toEqual(
       [
         "amountCents",
         "createdAt",
         "currency",
+        "eventDate",
         "eventId",
         "feeCents",
         "holdExpiresAt",

@@ -47,7 +47,7 @@ export function TierPicker({
 
   function handleBuy() {
     // The reservation itself happens on /checkout (it needs to exist
-    // before the widget can mount), so this button can't show a
+    // before the payment form can load), so this button can't show a
     // meaningful result yet — just enough feedback that the click
     // registered instead of appearing to do nothing while the route
     // transition and the reservation call are in flight.
@@ -132,7 +132,7 @@ export function TierPicker({
           </p>
           <p className="mt-1 font-body text-sm text-text-muted">
             Booking and payments are switched off on this public demo. The full
-            checkout — seat hold, payment widget, ticket — runs locally against a
+            checkout — seat hold, payment form, ticket — runs locally against a
             simulated payment provider; see the project README.
           </p>
         </div>
@@ -178,7 +178,7 @@ export function TierPicker({
             <Icon name="clock" size={16} className="mt-0.5 shrink-0" />
             <span>
               Seats are held for {Math.round(HOLD_DURATION_MS / 60_000)} minutes at checkout.
-              Sandbox test payment — no real charge.
+              Stripe test payment — no real charge.
             </span>
           </p>
         </div>

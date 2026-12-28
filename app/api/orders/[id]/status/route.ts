@@ -1,8 +1,7 @@
-import { retrievePayment } from "@/lib/hyperswitch";
+import { isValidPaymentId, retrievePayment } from "@/lib/stripe";
 import { errorKind, runLogged, type RequestLog } from "@/lib/log";
 import { bookingUnavailable } from "@/lib/app-mode";
 import { peekOrder, reconcileRetrievedPayment } from "@/lib/store";
-import { isValidPaymentId } from "@/lib/webhook-security";
 import { limitStatusCheck, rateLimitedResponse } from "@/lib/rate-limit";
 import {
   jsonNoStore,

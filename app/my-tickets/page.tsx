@@ -108,7 +108,7 @@ export default function MyTicketsPage() {
             {state.orders.map((order) => {
               const event = getEvent(order.eventId);
               const live = order.status === "succeeded" || order.status === "pending";
-              const stamp = event ? formatDateStamp(event.date, event.venueTimeZone) : null;
+              const stamp = event ? formatDateStamp(order.eventDate, event.venueTimeZone) : null;
               const colors = event ? posterColorClasses[event.posterColor] : null;
               return (
                 <li key={order.id}>
@@ -129,7 +129,7 @@ export default function MyTicketsPage() {
                       </p>
                       {event && (
                         <p className="font-body text-sm text-text-muted">
-                          {event.venue} · show {formatTime(event.date, event.venueTimeZone)}
+                          {event.venue} · show {formatTime(order.eventDate, event.venueTimeZone)}
                         </p>
                       )}
                       <p className="mt-1 font-mono text-xs text-text-muted">

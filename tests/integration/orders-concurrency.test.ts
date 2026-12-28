@@ -1,22 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { POST as createOrder } from "@/app/api/orders/route";
 import { getEvent } from "@/lib/events";
+import { readPaymentOrder } from "@/lib/payment-orders";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
 import { makeTestRedis } from "../helpers/redis";
 import { newGuest, orderRequest as guestOrderRequest } from "../helpers/guest";
 
-// T1A-06 (scenario 1: concurrent orders exceeding capacity) and
-// scenario 2 (successful orders have matching persisted records,
-// payment IDs, and hold entries). Exercises the real route handler,
-// the real store, local Redis, and the fake provider — asserting on
-// RAW counters and stored records, never clamped UI values.
+// More orders at once than there are seats, and every successful order has its
+// stored record, its own payment and its hold. Through the real route, store,
+// Redis and Postgres and the stand-in for Stripe, checking RAW counters and
+// stored records, never the clamped numbers a page shows.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP"; // 10 total — see lib/events.ts
 
-// One guest places every order (Phase 1B.4: a booking needs an established
-// guest session), which also exercises one identity owning many bookings.
+// One guest places every order, which also covers one visitor owning many
+// bookings.
 function orderRequest(cookie: string, quantity: number): Request {
   return guestOrderRequest(cookie, { eventId: EVENT_ID, tierName: TIER, quantity });
 }
@@ -51,12 +51,12 @@ describe("POST /api/orders under concurrency", () => {
     expect(orderKeys.length).toBe(capacity);
     expect(await r.zcard("pending_holds")).toBe(capacity);
 
-    // The fake was asked to create exactly one payment per success
-    // (reservations that lost the race never reach the provider).
-    const createCalls = getFake().calls.filter(
-      (c) => c.method === "POST" && c.path === "/payments"
-    );
+    // Exactly one payment per success, each under its own repeat key
+    // (reservations that lost the race never reach Stripe).
+    const createCalls = getFake().createCalls();
     expect(createCalls.length).toBe(capacity);
+    expect(new Set(createCalls.map((c) => c.idempotencyKey)).size).toBe(capacity);
+    expect(getFake().allPayments()).toHaveLength(capacity);
 
     // Each successful response maps to a stored, pending order that has
     // a payment id and a matching hold entry.
@@ -67,9 +67,14 @@ describe("POST /api/orders under concurrency", () => {
       const order = await r.get<Order>(`order:${body.orderId}`);
       expect(order).not.toBeNull();
       expect(order!.status).toBe("pending");
-      expect(order!.paymentId).toBeTruthy();
-      // The provider payment id stays server-side; the browser gets the
-      // order id (and the widget's client secret) only.
+      // Its own payment, for its own price, saved in Postgres as well.
+      const payment = getFake().getPayment(order!.paymentId!)!;
+      expect(payment.metadata.order_id).toBe(body.orderId);
+      expect(payment.amount).toBe(order!.amountCents);
+      expect(await readPaymentOrder(body.orderId)).toMatchObject({ paymentId: payment.id, closed: null });
+      // The payment id stays on the server; the browser gets the order id
+      // and that payment's secret only.
+      expect(body.clientSecret).toBe(payment.client_secret);
       expect(body.paymentId).toBeUndefined();
       expect(order!.ownerHash).toMatch(/^[0-9a-f]{64}$/);
       const holdScore = await r.zscore("pending_holds", body.orderId);

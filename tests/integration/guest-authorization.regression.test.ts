@@ -5,19 +5,17 @@ import { GET as listOrders, POST as createOrder } from "@/app/api/orders/route";
 import { GET as readOrder } from "@/app/api/orders/[id]/route";
 import { GET as orderStatus } from "@/app/api/orders/[id]/status/route";
 import { POST as refund } from "@/app/api/orders/[id]/refund/route";
-import { GET as paymentLookup } from "@/app/api/payments/[id]/route";
-import { POST as paymentCreate } from "@/app/api/payments/create/route";
-import { POST as webhook } from "@/app/api/webhooks/hyperswitch/route";
+import { POST as webhook } from "@/app/api/webhooks/stripe/route";
 import AdminPage from "@/app/admin/page";
 import { GUEST_SESSION_TTL_SECONDS } from "@/lib/constants";
 import { hashGuestCredential } from "@/lib/guest-session";
 import { reserveAndCreateOrder } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
-import { TEST_APP_ORIGIN, TEST_HYPERSWITCH_WEBHOOK_SECRET } from "../setup/constants";
-import { makeTestRedis } from "../helpers/redis";
+import { TEST_APP_ORIGIN } from "../setup/constants";
+import { makeTestRedis, snapshotRedis } from "../helpers/redis";
 import { makeOrder } from "../helpers/orders";
-import { makeWebhookRequest, signWebhookBody } from "../helpers/webhook";
+import { signedEvent } from "../helpers/webhook";
 import {
   cookieFromSetCookie,
   createOwnedOrder,
@@ -26,38 +24,16 @@ import {
   orderRequest,
 } from "../helpers/guest";
 
-// REGRESSION — Phase 1B.4 guest ownership and protected order access.
-// Before this phase any caller who knew an order id (or a provider payment
-// id) could read the order, trigger reconciliation, and refund it (SEC-02).
-// These tests drive the real routes against local Redis and the fake
-// provider and assert on raw stored state and recorded provider calls.
+// Orders belong to the guest who booked them. Anyone else, whatever they know
+// about an order, gets the same "not found" and causes nothing: no provider
+// call, no expiry, no write. Everything goes through the real routes.
 
 const r = makeTestRedis();
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";
 const INV_KEY = `inventory:${EVENT_ID}:${TIER}`;
 
-// Every key with its type and full raw content, so "no side effects" can be
-// asserted as "the whole store is byte-for-byte unchanged".
-async function snapshot(): Promise<string> {
-  const dump = await r.eval(
-    `local out = {}
-     local keys = redis.call('KEYS', '*')
-     table.sort(keys)
-     for _, k in ipairs(keys) do
-       local t = redis.call('TYPE', k).ok
-       local v
-       if t == 'string' then v = redis.call('GET', k)
-       elseif t == 'zset' then v = table.concat(redis.call('ZRANGE', k, 0, -1, 'WITHSCORES'), ',')
-       else v = '?' end
-       table.insert(out, k .. '|' .. t .. '|' .. v)
-     end
-     return out`,
-    [],
-    []
-  );
-  return (dump as string[]).join("\n");
-}
+const snapshot = () => snapshotRedis(r);
 
 function providerCalls(): number {
   return getFake().calls.length;
@@ -87,7 +63,7 @@ async function seedExpiredHold(): Promise<{ orderId: string; paymentId: string }
   order.holdExpiresAt = Date.now() - 60_000;
   await r.set(`order:${created.orderId}`, order);
   await r.zadd("pending_holds", { score: order.holdExpiresAt, member: created.orderId });
-  getFake().getPayment(created.paymentId)!.status = "succeeded";
+  getFake().pay(created.paymentId);
   return created;
 }
 
@@ -96,7 +72,7 @@ function forgedCookie(): string {
   return `conticx_guest=${randomBytes(32).toString("base64url")}`;
 }
 
-describe("[regression] guest session issuance", () => {
+describe("guest session issuance", () => {
   it("issues an HttpOnly, SameSite=Lax, host-only cookie and stores only its hash", async () => {
     const res = await guestSession(guestRequest("/api/guest-session", { method: "POST" }));
     const setCookie = res.headers.get("set-cookie")!;
@@ -166,7 +142,7 @@ describe("[regression] guest session issuance", () => {
   });
 });
 
-describe("[regression] order access is limited to the owning guest", () => {
+describe("order access is limited to the owning guest", () => {
   it("lets guest A read A's order with allow-listed fields and no-store", async () => {
     const { orderId, cookie } = await createOwnedOrder();
 
@@ -178,6 +154,7 @@ describe("[regression] order access is limited to the owning guest", () => {
     expect(body.id).toBe(orderId);
     expect(body.ownerHash).toBeUndefined();
     expect(body.paymentId).toBeUndefined();
+    expect(JSON.stringify(body)).not.toMatch(/pi_|_secret_/);
   });
 
   it("gives guest B the same generic 404 as a missing order, for reads and status", async () => {
@@ -202,7 +179,7 @@ describe("[regression] order access is limited to the owning guest", () => {
 
   it("does not let another guest's status poll reach the provider or reconcile", async () => {
     const { orderId, paymentId } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
     const guestB = await newGuest();
     const calls = providerCalls();
 
@@ -231,7 +208,7 @@ describe("[regression] order access is limited to the owning guest", () => {
   });
 
   it("keeps legacy orders without an owner inaccessible to every guest", async () => {
-    const legacy = makeOrder({ paymentId: "pay_legacy" });
+    const legacy = makeOrder({ paymentId: "pi_legacy" });
     delete legacy.ownerHash;
     await r.set(`order:${legacy.id}`, legacy);
     const guest = await newGuest();
@@ -269,11 +246,11 @@ describe("[regression] order access is limited to the owning guest", () => {
     expect(resA.headers.get("cache-control")).toBe("no-store");
     expect(idsA.sort()).toEqual([a1.orderId, a2.orderId].sort());
     expect(bodyB.orders.map((o: { id: string }) => o.id)).toEqual([b1.orderId]);
-    expect(JSON.stringify(bodyB)).not.toMatch(/ownerHash|paymentId|pay_/);
+    expect(JSON.stringify(bodyB)).not.toMatch(/ownerHash|paymentId|pi_|_secret_/);
   });
 });
 
-describe("[regression] ownership is bound inside the atomic reservation", () => {
+describe("ownership is bound inside the atomic reservation", () => {
   async function storeState(order: Order) {
     return {
       order: await r.get(`order:${order.id}`),
@@ -296,7 +273,7 @@ describe("[regression] ownership is bound inside the atomic reservation", () => 
   });
 
   it("does not let a guest claim a legacy ownerless order by replaying it", async () => {
-    const legacy = makeOrder({ status: "succeeded", paymentId: "pay_legacy" });
+    const legacy = makeOrder({ status: "succeeded", paymentId: "pi_legacy" });
     delete legacy.ownerHash;
     await r.set(`order:${legacy.id}`, legacy);
     await r.set(INV_KEY, 5);
@@ -360,7 +337,7 @@ describe("[regression] ownership is bound inside the atomic reservation", () => 
   });
 });
 
-describe("[regression] browser mutations require the trusted origin", () => {
+describe("browser mutations require the trusted origin", () => {
   const badOrigins: (string | null)[] = [
     null, // no Origin header
     "null",
@@ -423,7 +400,7 @@ describe("[regression] browser mutations require the trusted origin", () => {
   });
 });
 
-describe("[regression] refunds, payment lookups, and the organizer view are disabled", () => {
+describe("refunds and the organizer view are disabled", () => {
   it("refuses a refund for the owning guest with zero provider or store side effects", async () => {
     const { orderId } = await createOwnedOrder();
     const order = (await r.get<Order>(`order:${orderId}`))!;
@@ -440,19 +417,6 @@ describe("[regression] refunds, payment lookups, and the organizer view are disa
     expect(await snapshot()).toBe(before);
   });
 
-  it("answers the retired payment routes without contacting the provider", async () => {
-    const { paymentId } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
-    const before = await snapshot();
-    const calls = providerCalls();
-
-    expect((await paymentLookup()).status).toBe(410);
-    expect((await paymentCreate()).status).toBe(410);
-
-    expect(providerCalls()).toBe(calls);
-    expect(await snapshot()).toBe(before);
-  });
-
   it("renders the organizer view as not-found without reading anything", async () => {
     await seedExpiredHold();
     const before = await snapshot();
@@ -465,19 +429,12 @@ describe("[regression] refunds, payment lookups, and the organizer view are disa
   });
 });
 
-describe("[regression] provider webhooks stay independent of guest cookies", () => {
+describe("provider webhooks stay independent of guest cookies", () => {
   it("applies an authenticated webhook to a guest's order with no cookie present", async () => {
     const { orderId, paymentId } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
-    const body = JSON.stringify({
-      event_id: `evt_${randomUUID()}`,
-      event_type: "payment_succeeded",
-      content: { object: { payment_id: paymentId } },
-    });
+    getFake().pay(paymentId);
 
-    const res = await webhook(
-      makeWebhookRequest(body, signWebhookBody(body, TEST_HYPERSWITCH_WEBHOOK_SECRET))
-    );
+    const res = await webhook(signedEvent({ paymentId }));
 
     expect(res.status).toBe(200);
     expect((await r.get<Order>(`order:${orderId}`))!.status).toBe("succeeded");

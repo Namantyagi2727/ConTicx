@@ -1,13 +1,10 @@
 // Wraps the process-global `fetch` so test code can never make a real
 // outbound request by accident. This guards the `fetch` transport only:
 // it is NOT an OS-level or all-transport firewall. It covers the
-// application's outbound paths because both things the app talks to —
-// Upstash (via @upstash/redis) and Hyperswitch (via lib/hyperswitch's
-// `hyperswitchFetch`) — use the global `fetch` and nothing else. A
-// dependency that reached the network through a raw socket (node:net,
-// node:http/https, a native addon) would bypass this wrapper; nothing on
-// the exercised paths does, but the guard is not proof that nothing
-// else could.
+// application's outbound paths to Upstash (via @upstash/redis) and Stripe (lib/stripe.ts
+// makes Stripe's client use the global `fetch`). Postgres uses a raw socket
+// and bypasses this wrapper; its address is checked by the target guard
+// before any test runs.
 //
 // Two modes:
 //   - "block-all" (unit tests): every fetch throws. Unit tests must not

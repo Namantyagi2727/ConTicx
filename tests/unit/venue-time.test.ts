@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Home from "@/app/page";
@@ -23,8 +23,17 @@ vi.mock("next/navigation", async (importOriginal) => ({
   useRouter: () => ({ push() {}, replace() {}, refresh() {}, prefetch() {} }),
 }));
 
-// Venue wall-clock facts, written out from the catalog's own timestamps
-// (date + doors offset), not computed by the code under test.
+// The catalog's dates move with today, so today is fixed for these tests.
+// (How the dates move is covered in show-dates.test.ts.)
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-08-19T12:00:00Z") });
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
+
+// Venue wall-clock facts for that day, written out by hand, not computed by
+// the code under test.
 const EXPECTED: Record<string, { stamp: string; doors: string; show: string }> = {
   "neon-nights": { stamp: "SAT SEP 12", doors: "6:00 PM", show: "7:00 PM" },
   "indie-echoes": { stamp: "SUN SEP 20", doors: "7:15 PM", show: "8:00 PM" },
@@ -111,7 +120,8 @@ describe("[regression] venue-time display", () => {
   it("leaves the calendar file's UTC start instant unchanged", () => {
     for (const zone of ["UTC", "Asia/Tokyo"]) {
       setDefaultZone(zone);
-      const ics = buildEventIcs(getEvent("indie-echoes")!, { tierName: "GA", quantity: 1 }, new Date(0));
+      const event = getEvent("indie-echoes")!;
+      const ics = buildEventIcs(event, { eventDate: event.date, tierName: "GA", quantity: 1 }, new Date(0));
       expect(ics).toContain("DTSTART:20260921T000000Z");
       expect(ics).not.toMatch(/TZID|VTIMEZONE/);
     }
@@ -144,10 +154,11 @@ describe("[regression] venue-time display in rendered pages (UTC server)", () =>
     }
   });
 
-  it("tickets show venue date, doors, and show times", () => {
+  it("tickets show the date they were sold for, not the catalog's current one", () => {
     const order: OrderView = {
       id: "00000000-0000-4000-8000-000000000000",
       eventId: "indie-echoes",
+      eventDate: "2026-07-12T20:00:00-04:00",
       tierName: "GA",
       quantity: 1,
       unitPriceCents: 3500,
@@ -159,6 +170,6 @@ describe("[regression] venue-time display in rendered pages (UTC server)", () =>
       createdAt: 0,
     };
     const text = textOf(renderToStaticMarkup(createElement(Ticket, { order })));
-    expect(text).toContain("SUN SEP 20 · DOORS 7:15 PM · SHOW 8:00 PM · WARSAW");
+    expect(text).toContain("SUN JUL 12 · DOORS 7:15 PM · SHOW 8:00 PM · WARSAW");
   });
 });

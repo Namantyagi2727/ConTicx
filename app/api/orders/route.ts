@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import { errorKind, runLogged, type RequestLog } from "@/lib/log";
-import { bookingUnavailable } from "@/lib/app-mode";
+import { bookingUnavailable, paymentsUnavailableResponse } from "@/lib/app-mode";
 import { getEvent } from "@/lib/events";
 import {
   GUEST_ORDER_LIST_LIMIT,
@@ -17,8 +17,8 @@ import {
   recordDemandSignal,
   reserveBookingAttempt,
 } from "@/lib/store";
-import { newPaymentRequestId } from "@/lib/hyperswitch";
 import { ensureOrderPayment } from "@/lib/booking";
+import { installationMatches } from "@/lib/installation";
 import { checkRequestOrigin } from "@/lib/app-origin";
 import { authenticateGuest, ownsOrder } from "@/lib/guest-session";
 import { limitNewBooking, rateLimitedResponse } from "@/lib/rate-limit";
@@ -42,6 +42,10 @@ function soldOutMessage(remaining: number, tierName: string): string {
 // this guest's order index — no hold expiry, no provider call — and re-checks
 // ownership on every order before returning its allow-listed fields.
 export async function GET(request: Request) {
+  return runLogged("order.list", request, () => listOrders(request));
+}
+
+async function listOrders(request: Request): Promise<Response> {
   const unavailable = bookingUnavailable();
   if (unavailable) return unavailable;
   const guest = await authenticateGuest(request);
@@ -72,7 +76,10 @@ export async function GET(request: Request) {
 //   409 { code: "attempt_conflict" }              attempt reused with
 //        different tickets; nothing changed
 //   409 { code: "attempt_closed", orderStatus }   the attempt's order is
-//        paid, failed, or its hold lapsed; never re-booked
+//        paid, failed, or its hold lapsed ("pending": lapsed, not settled
+//        yet, may have been paid); never re-booked
+//   409 { code: "attempt_given_up" }              Stripe answered with errors
+//        three times; nothing was charged and nothing can be
 //   502 { code: "payment_setup_failed", held: true } provider refused this
 //        create request; the hold is KEPT (a refusal does not prove no
 //        payment exists) and flagged; retrying the same attempt is allowed
@@ -115,6 +122,21 @@ async function handleBooking(request: Request, log: RequestLog): Promise<Respons
       { code: "invalid_request", error: `Quantity must be between 1 and ${MAX_QUANTITY_PER_ORDER}` },
       400
     );
+  }
+
+  // This database must belong to this Redis namespace and Stripe account, or
+  // two sets of books would mix. Retries too: a server restarted with another
+  // account's key must not create the payment there.
+  let matches: boolean;
+  try {
+    matches = await installationMatches();
+  } catch (err) {
+    log.set({ reason: "installation_check_failed", errorKind: errorKind(err) });
+    return paymentsUnavailableResponse();
+  }
+  if (!matches) {
+    log.set({ reason: "installation_mismatch" });
+    return paymentsUnavailableResponse();
   }
 
   // Friendly pre-check for a nice error message in the common case — the
@@ -163,9 +185,8 @@ async function handleBooking(request: Request, log: RequestLog): Promise<Respons
     createdAt: now,
     ownerHash: guest.ownerHash,
     attemptId,
-    // The provider payment identity is fixed HERE, stored with the order by
-    // the atomic reservation, before any provider call.
-    paymentRequestId: newPaymentRequestId(),
+    // The catalogue's dates move with today; this order's date stays.
+    eventDate: event.date,
   };
 
   // Atomic reserve + persist + attempt binding: either the seats are
@@ -224,6 +245,7 @@ async function handleBooking(request: Request, log: RequestLog): Promise<Respons
     holdExpiresAt: order.holdExpiresAt,
     feeCents: order.feeCents,
     amountCents: order.amountCents,
+    eventDate: order.eventDate,
     replayed,
   };
 
@@ -246,12 +268,23 @@ async function handleBooking(request: Request, log: RequestLog): Promise<Respons
       log.set({ reason: outcome.reason });
       return jsonNoStore({ code: "processing", retryAfterMs: 2000, ...summary }, 202);
     case "closed": {
-      const lapsed = outcome.order.status === "pending";
+      // "pending" here means the hold ran out but Stripe's side isn't settled:
+      // the buyer may have paid, so never call it expired.
       return jsonNoStore(
-        { code: "attempt_closed", orderStatus: lapsed ? "expired" : outcome.order.status, ...summary },
+        { code: "attempt_closed", orderStatus: outcome.order.status, ...summary },
         409
       );
     }
+    case "given_up":
+      log.set({ reason: "payment_setup_given_up" });
+      return jsonNoStore(
+        {
+          code: "attempt_given_up",
+          error: "We could not set up payment for this booking. Nothing was charged. Please start a new booking.",
+          ...summary,
+        },
+        409
+      );
     case "refused":
       log.set({ reason: outcome.reason });
       return jsonNoStore(

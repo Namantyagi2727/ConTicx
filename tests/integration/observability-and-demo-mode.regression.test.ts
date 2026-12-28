@@ -4,20 +4,20 @@ import { POST as createOrderRoute, GET as listOrdersRoute } from "@/app/api/orde
 import { GET as readOrderRoute } from "@/app/api/orders/[id]/route";
 import { GET as orderStatusRoute } from "@/app/api/orders/[id]/status/route";
 import { POST as guestSessionRoute } from "@/app/api/guest-session/route";
-import { POST as webhookRoute } from "@/app/api/webhooks/hyperswitch/route";
+import { POST as webhookRoute } from "@/app/api/webhooks/stripe/route";
 import EventPage from "@/app/events/[id]/page";
+import { closeDb } from "@/lib/db";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
-import { TEST_HYPERSWITCH_WEBHOOK_SECRET } from "../setup/constants";
+import { TEST_STRIPE_SECRET_KEY, TEST_STRIPE_WEBHOOK_SECRET } from "../setup/constants";
 import { failRedisCommand } from "../helpers/faults";
 import { makeTestRedis, snapshotRedis } from "../helpers/redis";
 import { createOwnedOrder, guestRequest, newGuest, orderRequest } from "../helpers/guest";
-import { makeWebhookRequest, signWebhookBody } from "../helpers/webhook";
+import { eventBody, makeWebhookRequest, signedEvent, signWebhookBody } from "../helpers/webhook";
 
-// REGRESSION — closeout: structured request logs on the booking, order-status,
-// and webhook routes (with sensitive-data exclusion), and the browse-only demo
-// mode, which must refuse every booking/order/webhook entry point and keep the
-// event page from touching inventory or the provider.
+// Two things: what the booking, status and webhook routes write to the log
+// (enough to follow a request, never an id or secret that opens something),
+// and browse-only mode, where every booking route refuses before any work.
 
 const r = makeTestRedis();
 
@@ -51,11 +51,13 @@ function requestLines(op: string): Line[] {
 // Everything secret that the flow handles must be absent from every log line.
 function expectNoSecrets(secrets: (string | undefined)[]) {
   const all = raw.join("\n");
-  for (const s of secrets) if (s) expect(all).not.toContain(s);
+  for (const s of [...secrets, TEST_STRIPE_SECRET_KEY, TEST_STRIPE_WEBHOOK_SECRET]) {
+    if (s) expect(all).not.toContain(s);
+  }
   expect(all).not.toMatch(/conticx_guest=|_secret_|"ownerHash"|"clientSecret"|"attemptId"/);
 }
 
-describe("[regression] structured request logs", () => {
+describe("structured request logs", () => {
   it("logs a booking with request id, outcome, and duration — and no secrets", async () => {
     const guest = await newGuest();
     const attemptId = randomUUID();
@@ -78,7 +80,7 @@ describe("[regression] structured request logs", () => {
     expect(res.headers.get("x-request-id")).toBe(line.requestId);
     expect(typeof line.durationMs).toBe("number");
     expect(line.requestId).not.toBe(attemptId);
-    expectNoSecrets([guest.split("=")[1], order.ownerHash, body.clientSecret, attemptId, order.paymentRequestId]);
+    expectNoSecrets([guest.split("=")[1], order.ownerHash, body.clientSecret, attemptId, order.paymentId]);
   });
 
   it("logs failures with a safe outcome and no order details for unauthorized callers", async () => {
@@ -105,7 +107,7 @@ describe("[regression] structured request logs", () => {
 
   it("logs an owned status refresh with the order's outcome", async () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
     lines = [];
     await orderStatusRoute(guestRequest(`/api/orders/${orderId}/status`, { cookie }), {
       params: Promise.resolve({ id: orderId }),
@@ -113,40 +115,56 @@ describe("[regression] structured request logs", () => {
     expect(requestLines("order.status")[0]).toMatchObject({ orderId, outcome: "succeeded", status: 200 });
   });
 
-  it("logs an infrastructure error by class only, never its message", async () => {
+  it("logs a Redis error by class only, never its message", async () => {
     const guest = await newGuest();
-    const restore = failRedisCommand((b) => b.includes("PAYMENT_CREATE_LEASE"));
+    const restore = failRedisCommand((b) => b.includes("ORDER['PAYMENTID'] = PAYMENTID"));
     const res = await createOrderRoute(orderRequest(guest));
     restore();
     expect(res.status).toBe(202);
     const [line] = requestLines("booking.create");
     expect(line).toMatchObject({ outcome: "processing", reason: "payment_setup_error", errorKind: "UpstashError" });
     expect(raw.join("\n")).not.toContain("injected redis failure");
+    expectNoSecrets([getFake().allPayments()[0].id]);
+  });
+
+  it("logs a Postgres error without its message, address or password", async () => {
+    const guest = await newGuest();
+    const url = process.env.DATABASE_URL;
+    await closeDb();
+    process.env.DATABASE_URL = "postgres://someuser:hidden-password@127.0.0.1:1/conticx_test";
+    try {
+      const res = await createOrderRoute(orderRequest(guest));
+      expect(res.status).toBe(503);
+      expect(await res.text()).not.toMatch(/someuser|hidden-password|127\.0\.0\.1/);
+    } finally {
+      await closeDb();
+      process.env.DATABASE_URL = url;
+    }
+    expect(requestLines("booking.create")[0]).toMatchObject({ status: 503, reason: "installation_check_failed" });
+    expect(raw.join("\n")).not.toMatch(/someuser|hidden-password|127\.0\.0\.1|ECONNREFUSED/);
   });
 
   it("logs webhooks without bodies or signatures, and the event id only once authenticated", async () => {
     const { paymentId } = await createOwnedOrder();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
     lines = [];
     raw = [];
     const eventId = `evt_${randomUUID()}`;
-    const body = JSON.stringify({
-      event_id: eventId,
-      event_type: "payment_succeeded",
-      content: { object: { payment_id: paymentId } },
-    });
-    const signature = signWebhookBody(body, TEST_HYPERSWITCH_WEBHOOK_SECRET);
+    const body = eventBody({ paymentId, id: eventId });
+    const signature = signWebhookBody(body);
+    const forgedSignature = signature.replace(/v1=.*/, `v1=${"0".repeat(64)}`);
 
-    await webhookRoute(makeWebhookRequest(body, "0".repeat(128)));
+    await webhookRoute(makeWebhookRequest(body, forgedSignature));
     await webhookRoute(makeWebhookRequest(body, signature));
 
     const [forged, valid] = requestLines("webhook.receive");
-    expect(forged).toMatchObject({ outcome: "unauthorized", status: 401, reason: "signature_mismatch" });
+    expect(forged).toMatchObject({ outcome: "unauthorized", status: 401, reason: "signature_invalid" });
     expect(forged).not.toHaveProperty("webhookEventId");
     expect(valid).toMatchObject({ status: 200, webhookEventId: eventId });
     const all = raw.join("\n");
-    expect(all).not.toContain(signature);
-    expect(all).not.toContain("payment_succeeded");
+    expect(all).not.toContain(signature.split("v1=")[1]);
+    expect(all).not.toContain("payment_intent");
+    expect(all).not.toContain(TEST_STRIPE_WEBHOOK_SECRET);
     expect(all).not.toContain(paymentId);
   });
 
@@ -162,7 +180,7 @@ describe("[regression] structured request logs", () => {
   });
 });
 
-describe("[regression] browse-only demo mode", () => {
+describe("browse-only demo mode", () => {
   beforeEach(() => {
     process.env.CONTICX_MODE = "browse-only";
   });
@@ -173,7 +191,7 @@ describe("[regression] browse-only demo mode", () => {
   it("refuses every booking, order, ticket, and webhook entry point before any work", async () => {
     // An expired hold any expiry pass would act on, created in full mode.
     process.env.CONTICX_MODE = "full";
-    const { orderId, cookie } = await createOwnedOrder();
+    const { orderId, paymentId, cookie } = await createOwnedOrder();
     const order = (await r.get<Order>(`order:${orderId}`))!;
     order.holdExpiresAt = Date.now() - 60_000;
     await r.set(`order:${orderId}`, order);
@@ -182,7 +200,6 @@ describe("[regression] browse-only demo mode", () => {
     const before = await snapshotRedis(r);
     const calls = getFake().calls.length;
     const params = { params: Promise.resolve({ id: orderId }) };
-    const body = JSON.stringify({ event_id: "evt_x", event_type: "payment_succeeded", content: { object: { payment_id: "pay_x" } } });
 
     const responses = [
       await guestSessionRoute(guestRequest("/api/guest-session", { method: "POST" })),
@@ -190,7 +207,7 @@ describe("[regression] browse-only demo mode", () => {
       await listOrdersRoute(guestRequest("/api/orders", { cookie })),
       await readOrderRoute(guestRequest(`/api/orders/${orderId}`, { cookie }), params),
       await orderStatusRoute(guestRequest(`/api/orders/${orderId}/status`, { cookie }), params),
-      await webhookRoute(makeWebhookRequest(body, signWebhookBody(body, TEST_HYPERSWITCH_WEBHOOK_SECRET))),
+      await webhookRoute(signedEvent({ paymentId })),
     ];
 
     for (const res of responses) {

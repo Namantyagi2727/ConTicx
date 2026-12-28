@@ -1,10 +1,11 @@
 // "Add to calendar" for a confirmed ticket: an RFC 5545 iCalendar file built
-// from the event catalog, generated in the browser from ticket data the page
-// is already authorized to show.
+// from the event catalog and the ticket, generated in the browser from ticket
+// data the page is already authorized to show.
 //
 // What goes in, and why:
-//   DTSTART      the event's start instant, from its ISO-8601 timestamp with
-//                UTC offset, written in UTC ("...Z"). A UTC time is
+//   DTSTART      the start instant saved with the ticket (never the catalog's
+//                moving date), from its ISO-8601 timestamp with UTC offset,
+//                written in UTC ("...Z"). A UTC time is
 //                unambiguous, so no TZID/VTIMEZONE is needed and calendar
 //                apps show it in the viewer's own zone.
 //   (no DTEND)   the catalog has no end time or duration, and none is
@@ -14,7 +15,8 @@
 //                event, artist, venue and address, doors offset, age
 //                restriction, and the ticket's tier and quantity — all TEXT,
 //                escaped per §3.3.11.
-//   UID          derived from the event id only.
+//   UID          derived from the event id and that start instant, so tickets
+//                for the same show on different dates stay separate entries.
 // Deliberately absent: order ids, URLs, guest credentials, payment ids, and
 // anything else that is private or could grant access.
 
@@ -64,12 +66,13 @@ export function toIcsUtc(iso: string): string {
 }
 
 export interface CalendarTicket {
+  eventDate: string; // ISO 8601, saved with the order
   tierName: string;
   quantity: number;
 }
 
 export function buildEventIcs(
-  event: EventRecord,
+  event: Omit<EventRecord, "date">,
   ticket: CalendarTicket,
   now: Date = new Date()
 ): string {
@@ -80,6 +83,8 @@ export function buildEventIcs(
     "Booked on ConTicx (demo).",
   ].join("\n");
 
+  const start = toIcsUtc(ticket.eventDate);
+
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
@@ -87,9 +92,9 @@ export function buildEventIcs(
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",
-    `UID:${event.id}@conticx.event`,
+    `UID:${event.id}-${start}@conticx.event`,
     `DTSTAMP:${toIcsUtc(now.toISOString())}`,
-    `DTSTART:${toIcsUtc(event.date)}`,
+    `DTSTART:${start}`,
     `SUMMARY:${escapeIcsText(`${event.name} — ${event.artist}`)}`,
     `LOCATION:${escapeIcsText(`${event.venue}, ${event.venueAddress}`)}`,
     `DESCRIPTION:${escapeIcsText(description)}`,

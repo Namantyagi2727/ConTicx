@@ -3,11 +3,8 @@ import { reserveAndCreateOrder } from "@/lib/store";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 atomic reserve-and-create (requirement A).
-// Reserving inventory and persisting the order + hold index are now one
-// atomic Redis script: they succeed together or not at all, and an
-// insufficient request mutates nothing. Assertions read RAW Redis state,
-// never the clamped display value.
+// Reserving seats and storing the order with its hold is one script: all of it
+// happens or none of it. Checked on the raw counter, not the displayed number.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";

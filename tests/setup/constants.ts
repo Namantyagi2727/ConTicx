@@ -1,36 +1,26 @@
-// Fixed, loopback-only endpoints and credentials the test suite uses.
-// These are deliberately fake: a dedicated local Redis (through the
-// serverless-redis-http adapter) and an in-process fake Hyperswitch.
-// No value here points at a real service, and nothing here is read
-// from .env.local — see vitest.config.ts (`test.env`) and the target
-// guard (tests/setup/target-guard.ts), which together make sure the
-// application code under test can never reach a remote host.
+// Fixed, loopback-only endpoints and made-up credentials for the tests: a
+// local Redis (through the serverless-redis-http adapter), a local Postgres
+// and an in-process stand-in for Stripe. Nothing here points at a real
+// service and nothing is read from .env.local (see vitest.config.ts and
+// tests/setup/target-guard.ts).
 
-// serverless-redis-http adapter, published on 127.0.0.1 by
-// docker-compose.test.yml. Port and token must match that file.
+// Ports, names and passwords must match docker-compose.test.yml.
 export const TEST_REDIS_URL = "http://127.0.0.1:38079";
 export const TEST_REDIS_TOKEN = "conticx_test_token";
+export const TEST_DATABASE_NAME = "conticx_test";
+// The owner applies the migrations; the app logs in with far fewer rights.
+export const TEST_DATABASE_ADMIN_URL = `postgres://conticx_owner:conticx_test_owner@127.0.0.1:38077/${TEST_DATABASE_NAME}`;
+export const TEST_DATABASE_URL = `postgres://conticx_app_test:conticx_test_app@127.0.0.1:38077/${TEST_DATABASE_NAME}`;
 
-// Hyperswitch fake: a fixed loopback port, so the URL that
-// lib/hyperswitch.ts captures at import time (through vitest's
-// `test.env`) is already correct; the integration setup only has to
-// make sure the in-process fake is listening on this port before any
-// test makes a call. Keys use the sandbox prefixes the app expects but
-// are fake values.
-export const TEST_HYPERSWITCH_PORT = 38171;
-export const TEST_HYPERSWITCH_BASE_URL = `http://127.0.0.1:${TEST_HYPERSWITCH_PORT}`;
-export const TEST_HYPERSWITCH_API_KEY = "snd_test_fake_secret_key";
-export const TEST_HYPERSWITCH_PUBLISHABLE_KEY = "pk_snd_test_fake_publishable_key";
-// Fake webhook signing secret (the business profile's
-// payment_response_hash_key, in real Hyperswitch). Tests HMAC-SHA512 the
-// raw body with this to produce valid X-Webhook-Signature-512 vectors.
-export const TEST_HYPERSWITCH_WEBHOOK_SECRET = "whsec_test_fake_webhook_secret";
+export const TEST_STRIPE_PORT = 38171;
+export const TEST_STRIPE_API_BASE = `http://127.0.0.1:${TEST_STRIPE_PORT}`;
+export const TEST_STRIPE_SECRET_KEY = "sk_test_fake_secret_key";
+export const TEST_STRIPE_PUBLISHABLE_KEY = "pk_test_fake_publishable_key";
+export const TEST_STRIPE_WEBHOOK_SECRET = "whsec_fake_webhook_secret";
 
 // Hosts the network guard treats as local. Anything else is blocked.
 export const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-// Trusted application origin for the test run (APP_ORIGIN). Route tests
-// build requests against http://localhost, and browser-mutation routes
-// accept only this exact Origin header. Plain http, so the guest cookie is
-// not Secure here; the https variant is covered by a unit test.
+// Trusted application origin for the test run (APP_ORIGIN). Plain http, so the
+// guest cookie is not Secure here; the https case has a unit test.
 export const TEST_APP_ORIGIN = "http://localhost";

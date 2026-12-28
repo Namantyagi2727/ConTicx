@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { assertLocalSpikeTarget } from "../../scripts/spike-test";
 
-// T1A-11. The spike script must refuse remote targets before any Redis
+// The spike script must refuse remote targets before any Redis
 // or HTTP operation. Tested with fixtures only — no host is contacted.
 // Importing the script here does NOT run it: its main() is gated behind
 // a direct-run check.

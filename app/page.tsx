@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { events } from "@/lib/events";
+import { getEvents } from "@/lib/events";
 import { formatCents, formatDateStamp } from "@/lib/format";
 import { posterColorClasses } from "@/lib/theme";
 import { PosterArt } from "@/components/PosterArt";
@@ -12,11 +12,13 @@ import { Icon } from "@/components/Icon";
 const CARD_ROTATIONS = ["rotate-[-1.75deg]", "rotate-[1.5deg]", "rotate-[-1deg]"];
 
 // Read at request time so the page's description of the demo always matches
-// what the server actually enforces (see lib/app-mode.ts).
+// what the server actually enforces (see lib/app-mode.ts), and so the show
+// dates are worked out for today.
 export const dynamic = "force-dynamic";
 
 export default function Home() {
   const browseOnly = appMode() === "browse-only";
+  const events = getEvents();
   return (
     <main className="flex-1">
       <section className="mx-auto max-w-5xl px-6 pt-14 pb-12 sm:px-10 sm:pt-20">
@@ -26,7 +28,7 @@ export default function Home() {
           LOUD NIGHTS.
         </h1>
         <p className="mt-6 max-w-md font-body text-base text-text-muted">
-          Three shows, three rooms, this fall in Brooklyn. Tickets held for
+          Three shows, three rooms, coming up in Brooklyn. Tickets held for
           ten minutes at checkout — test payments, real urgency.
         </p>
         <p className="mt-6 inline-flex max-w-md items-start gap-2.5 rounded-sm border border-ink-line bg-ink-raised px-3 py-2.5 font-body text-sm text-text-muted">
@@ -41,7 +43,7 @@ export default function Home() {
           ) : (
             <span>
               <strong className="font-semibold text-text">Sandbox demo.</strong> Book a
-              seat and pay with a Hyperswitch test card — no real money moves,
+              seat and pay with a Stripe test card — no real money moves,
               and the shows and tickets are fictional. Checkout shows the
               card to use.
             </span>
@@ -151,7 +153,7 @@ export default function Home() {
               </p>
               <p className="mt-2 font-body text-sm leading-relaxed text-text-muted">
                 Pick a tier and your seats are held for ten minutes while
-                you pay in the checkout widget. Reloading checkout picks up
+                you pay on the checkout page. Reloading checkout picks up
                 the same booking instead of starting another.
               </p>
             </div>
@@ -172,7 +174,7 @@ export default function Home() {
               <p className="mt-2 font-body text-sm leading-relaxed text-text-muted">
                 {browseOnly
                   ? "Browse-only: nothing can be booked or paid for here, and no payment provider is contacted."
-                  : "Hyperswitch sandbox: test cards only, no real charges. The shows and tickets are fictional."}
+                  : "Stripe test mode: test cards only, no real charges. The shows and tickets are fictional."}
               </p>
             </div>
           </div>

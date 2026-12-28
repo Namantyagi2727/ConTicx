@@ -1,12 +1,9 @@
-// Refuses to let the integration suite run against anything but the
-// dedicated local test services. Called once before any integration
-// test touches Redis or the provider. It inspects the environment the
-// app will actually read (the same variable names lib/redis.ts and
-// lib/hyperswitch.ts consume) and throws if any of them look remote, so
-// a stray value in the shell or CI can never redirect a destructive
-// test at a real database or the Hyperswitch sandbox.
+// Refuses to run the integration tests against anything but the local test
+// services. Called once before any test touches Redis, Postgres or Stripe. It
+// looks at the same variables the app reads, so a stray value in the shell or
+// in CI can't aim a destructive test at a real database.
 
-import { LOOPBACK_HOSTS, TEST_REDIS_TOKEN } from "./constants";
+import { LOOPBACK_HOSTS, TEST_DATABASE_NAME, TEST_REDIS_TOKEN } from "./constants";
 
 export class RemoteTargetError extends Error {
   constructor(message: string) {
@@ -15,27 +12,19 @@ export class RemoteTargetError extends Error {
   }
 }
 
-function assertLoopback(label: string, value: string | undefined): void {
+// Never puts the value in the message: a connection string holds a password.
+function assertLoopback(label: string, value: string | undefined): URL {
   if (!value) throw new RemoteTargetError(`${label} is not set`);
-  let hostname: string;
+  let url: URL;
   try {
-    ({ hostname } = new URL(value));
+    url = new URL(value);
   } catch {
-    throw new RemoteTargetError(`${label} is not a valid URL: ${value}`);
+    throw new RemoteTargetError(`${label} is not a valid URL`);
   }
-  if (/\.upstash\.io$/i.test(hostname)) {
-    throw new RemoteTargetError(
-      `${label} points at Upstash (${hostname}); refusing to run against a hosted database`
-    );
+  if (!LOOPBACK_HOSTS.has(url.hostname)) {
+    throw new RemoteTargetError(`${label} is not a loopback host: ${url.hostname}`);
   }
-  if (/hyperswitch\.io$/i.test(hostname)) {
-    throw new RemoteTargetError(
-      `${label} points at Hyperswitch (${hostname}); refusing to call the real provider`
-    );
-  }
-  if (!LOOPBACK_HOSTS.has(hostname)) {
-    throw new RemoteTargetError(`${label} is not a loopback host: ${hostname}`);
-  }
+  return url;
 }
 
 export interface TargetEnv {
@@ -43,22 +32,26 @@ export interface TargetEnv {
   UPSTASH_REDIS_REST_TOKEN?: string;
   KV_REST_API_URL?: string;
   KV_REST_API_TOKEN?: string;
-  HYPERSWITCH_BASE_URL?: string;
+  STRIPE_API_BASE?: string;
+  DATABASE_URL?: string;
 }
 
-// Exported pure function so it can be unit-tested with fixtures instead
-// of by contacting any host (see tests/unit/target-guard.test.ts).
+// Pure, so it can be tested with made-up values.
 export function assertLocalTargets(env: TargetEnv): void {
   assertLoopback("UPSTASH_REDIS_REST_URL", env.UPSTASH_REDIS_REST_URL);
-  // @upstash/redis also reads the KV_* aliases; if they are set they
-  // must be local too, or they could silently win.
+  // @upstash/redis also reads the KV_* names.
   if (env.KV_REST_API_URL) assertLoopback("KV_REST_API_URL", env.KV_REST_API_URL);
-  assertLoopback("HYPERSWITCH_BASE_URL", env.HYPERSWITCH_BASE_URL);
+  assertLoopback("STRIPE_API_BASE", env.STRIPE_API_BASE);
+
+  // The network guard can't see Postgres (a raw socket, not fetch), so the
+  // address and the database name are both checked here.
+  const database = assertLoopback("DATABASE_URL", env.DATABASE_URL);
+  if (database.pathname !== `/${TEST_DATABASE_NAME}` || database.search !== "") {
+    throw new RemoteTargetError("DATABASE_URL is not the dedicated test database");
+  }
 
   if (env.UPSTASH_REDIS_REST_TOKEN !== TEST_REDIS_TOKEN) {
-    throw new RemoteTargetError(
-      "UPSTASH_REDIS_REST_TOKEN is not the dedicated test token; refusing to proceed"
-    );
+    throw new RemoteTargetError("UPSTASH_REDIS_REST_TOKEN is not the dedicated test token");
   }
 }
 

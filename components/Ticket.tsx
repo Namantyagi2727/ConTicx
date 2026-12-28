@@ -12,7 +12,7 @@ import { posterColorClasses } from "@/lib/theme";
 import type { EventRecord, OrderView } from "@/lib/types";
 
 // Builds the .ics in the browser from the event catalog and this already
-// authorized ticket (tier and quantity only) and hands it to the browser as
+// authorized ticket (date, tier and quantity only) and hands it to the browser as
 // a download. Nothing is sent anywhere.
 function downloadCalendarFile(event: EventRecord, order: OrderView) {
   const blob = new Blob([buildEventIcs(event, order)], { type: "text/calendar;charset=utf-8" });
@@ -34,7 +34,8 @@ export function Ticket({ order }: { order: OrderView }) {
   const refunded = order.status === "refunded";
   const event = getEvent(order.eventId);
   const colors = event ? posterColorClasses[event.posterColor] : null;
-  const stamp = event ? formatDateStamp(event.date, event.venueTimeZone) : null;
+  // The date this ticket was sold for. The catalog's own date moves on.
+  const stamp = event ? formatDateStamp(order.eventDate, event.venueTimeZone) : null;
 
   useEffect(() => {
     QRCode.toDataURL(order.id, {
@@ -76,8 +77,8 @@ export function Ticket({ order }: { order: OrderView }) {
               {stamp && (
                 <p className="mt-3 font-mono text-xs font-bold tracking-wide text-paper-ink/80">
                   {stamp.weekday} {stamp.month} {stamp.day} · DOORS{" "}
-                  {formatDoorsTime(event.date, event.doorsMinutesBeforeShow, event.venueTimeZone)} · SHOW{" "}
-                  {formatTime(event.date, event.venueTimeZone)} · {event.venue.toUpperCase()}
+                  {formatDoorsTime(order.eventDate, event.doorsMinutesBeforeShow, event.venueTimeZone)} · SHOW{" "}
+                  {formatTime(order.eventDate, event.venueTimeZone)} · {event.venue.toUpperCase()}
                 </p>
               )}
             </>

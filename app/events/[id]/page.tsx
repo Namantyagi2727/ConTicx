@@ -13,7 +13,8 @@ import type { TierAvailability } from "@/lib/types";
 
 // Remaining inventory comes from an in-memory store that changes as
 // orders come in, so this page can't be statically prerendered — it
-// needs to recompute availability on every request.
+// needs to recompute availability (and the show's moving date) on every
+// request.
 export const dynamic = "force-dynamic";
 
 export default async function EventPage({

@@ -4,7 +4,7 @@
 //
 //   - Orders and inventory are read-modify-write state that changes
 //     on every purchase, and must be visible to every serverless
-//     instance handling this app — a Hyperswitch webhook can land on
+//     instance handling this app — a Stripe webhook can land on
 //     a completely different instance than the one that created the
 //     order, so anything kept in that instance's process memory would
 //     silently never see the update. Shared storage is a hard
@@ -28,28 +28,20 @@
 // to check first and write last. See reserveAndCreateOrder /
 // transitionOrder / attachPaymentId below.
 
-import { randomUUID } from "node:crypto";
 import { redis } from "./redis";
 import { errorKind, logEvent } from "./log";
-import {
-  failedPaymentFinality,
-  hyperswitchFetch,
-  retrievePayment,
-  type ProviderPayment,
-  type ProviderRequestOptions,
-  type RetrievePaymentResult,
-} from "./hyperswitch";
+import { cancelPayment, retrievePayment, type ProviderPayment, type RetrievePaymentResult } from "./stripe";
+import { closePaymentOrder, readPaymentOrder, tierHasOrders } from "./payment-orders";
 import {
   DEMAND_WINDOW_SECONDS,
-  FAILED_FINALITY_EXPIRY_TIMEOUT_MS,
   HOLD_EXPIRY_BATCH_SIZE,
   HOLD_EXPIRY_BUDGET_WINDOW_MS,
   HOLD_EXPIRY_MIN_CALL_MS,
   HOLD_EXPIRY_PROVIDER_BUDGET_MS,
   MAX_INVENTORY,
-  PAYMENT_ATTEMPT_TTL_SECONDS,
   WEBHOOK_EVENT_TTL_SECONDS,
 } from "./constants";
+import { installationMatches } from "./installation";
 import { bindPaymentToOrder, decideFromStatus, type Decision } from "./payment-policy";
 import type { Order, OrderStatus } from "./types";
 import { redisKeyPrefix, rk } from "./redis-keys";
@@ -117,20 +109,6 @@ function bookingAttemptKey(ownerHash: string, attemptId: string) {
   return rk(`booking_attempt:${ownerHash}:${attemptId}`);
 }
 
-// Payment-creation lease for one order (Phase 1B.5). See
-// BOOKING_PAYMENT_LEASE_MS: an optimisation against redundant provider
-// calls, never the justification for retrying one.
-function paymentLeaseKey(orderId: string) {
-  return rk(`payment_create_lease:${orderId}`);
-}
-
-// Per-order marker that a provider payment was ATTEMPTED (set just before
-// the create call, cleared once its id is attached). Read only when an
-// expired hold has no attached payment id.
-function paymentAttemptKey(id: string) {
-  return rk(`payment_attempt:${id}`);
-}
-
 // ---------------------------------------------------------------------------
 // Atomic Redis-side operations (Lua). KEYS are passed explicitly so the
 // key layout stays visible here, and every branch that could fail is
@@ -150,8 +128,8 @@ function paymentAttemptKey(id: string) {
 // against a legacy order that has no owner — is a CONFLICT with no write.
 //
 // Phase 1B.5: the order MUST also carry its booking attempt (attemptId, a
-// UUID) and its provider payment identity (paymentRequestId, "pay_" + 26
-// lowercase alphanumerics = 30 chars). The attempt record (KEYS[6],
+// UUID) and the date of the show it was sold for (eventDate), because the
+// catalogue's dates move. The attempt record (KEYS[6],
 // booking_attempt:<ownerHash>:<attemptId>) is written in the same step and
 // never expires. When the attempt is already bound to another order, the
 // script returns that order instead of booking again: ATTEMPT_EXISTS if the
@@ -161,7 +139,7 @@ function paymentAttemptKey(id: string) {
 //
 // Returns: {'OK', remaining} | {'SOLD_OUT', remaining} | {'EXISTS', status}
 //        | {'CONFLICT', status} | {'ATTEMPT_EXISTS', orderId}
-//        | {'ATTEMPT_CONFLICT', orderId} | {'LOST'} | {'ERR', reason}
+//        | {'ATTEMPT_CONFLICT', orderId} | {'LOST'} | {'UNSEEDED'} | {'ERR', reason}
 const RESERVE_AND_CREATE_SCRIPT = `
 local invKey = KEYS[1]
 local orderKey = KEYS[2]
@@ -174,6 +152,8 @@ local total = tonumber(ARGV[2])
 local maxInv = tonumber(ARGV[3])
 -- Key namespace (lib/redis-keys.ts); '' when unset.
 local ns = ARGV[4] or ''
+-- '1' once the caller has checked that Postgres knows no order for this tier.
+local maySeed = ARGV[5] == '1'
 
 if not orderJson or orderJson == '' then return {'ERR', 'bad_order'} end
 if not maxInv or maxInv < 1 then return {'ERR', 'bad_max'} end
@@ -210,10 +190,9 @@ if type(attemptId) ~= 'string' or #attemptId ~= 36 or not string.match(attemptId
   return {'ERR', 'bad_attempt'}
 end
 if attemptKey ~= ns .. 'booking_attempt:' .. owner .. ':' .. attemptId then return {'ERR', 'bad_attempt_key'} end
--- Provider payment identity, fixed before any provider call.
-local payReq = incoming['paymentRequestId']
-if type(payReq) ~= 'string' or #payReq ~= 30 or not string.match(payReq, '^pay_[a-z0-9]+$') then
-  return {'ERR', 'bad_payment_request_id'}
+-- The show date this order was sold for; the catalogue's date moves.
+if type(incoming['eventDate']) ~= 'string' or incoming['eventDate'] == '' then
+  return {'ERR', 'bad_event_date'}
 end
 -- Quantity must be a POSITIVE INTEGER within the safe bound: a value Lua
 -- could parse numerically (e.g. 1.5) is not enough — DECRBY needs a whole
@@ -311,6 +290,7 @@ else
   if redis.call('EXISTS', initKey) == 1 then
     return {'LOST'}
   end
+  if not maySeed then return {'UNSEEDED'} end
   remaining = total
   needSeed = true
 end
@@ -503,8 +483,19 @@ if mode == 'dequeue' then
   end
 end
 
+-- A flag about money stays until a person has looked: a later, lesser reason
+-- must not replace it.
+local keep = false
+if flagType == 'string' then
+  local okF, flag = pcall(cjson.decode, redis.call('GET', flagKey))
+  if okF and type(flag) == 'table' and type(flag['reason']) == 'string' then
+    keep = string.match(flag['reason'], '^money_') ~= nil
+        or string.match(flag['reason'], '^conflict_succeeded') ~= nil
+  end
+end
+
 -- Writes only below this line; every key was type-checked above.
-redis.call('SET', flagKey, flagJson)
+if not keep then redis.call('SET', flagKey, flagJson) end
 redis.call('ZADD', indexKey, at, orderId)
 if mode == 'dequeue' then
   redis.call('ZREM', holdsKey, orderId)
@@ -517,12 +508,13 @@ return {'FLAGGED'}
 // missing: refuse, no mutation). Neither present -> genuinely new tier,
 // so seed the init record and counter together and return the total.
 //
-// Returns: {'OK', remaining} | {'LOST'} | {'ERR', reason}
+// Returns: {'OK', remaining} | {'LOST'} | {'UNSEEDED'} | {'ERR', reason}
 const READ_AVAILABILITY_SCRIPT = `
 local invKey = KEYS[1]
 local initKey = KEYS[2]
 local total = tonumber(ARGV[1])
 local maxInv = tonumber(ARGV[2])
+local maySeed = ARGV[3] == '1'
 if not maxInv or maxInv < 1 then return {'ERR', 'bad_max'} end
 if not total or total ~= math.floor(total) or total < 0 or total > maxInv then
   return {'ERR', 'bad_total'}
@@ -548,6 +540,7 @@ end
 if redis.call('EXISTS', initKey) == 1 then
   return {'LOST'}
 end
+if not maySeed then return {'UNSEEDED'} end
 
 redis.call('SET', initKey, total)
 redis.call('SET', invKey, total)
@@ -591,6 +584,24 @@ function resultCode(result: unknown[]): string {
   return typeof result[0] === "string" ? result[0] : String(result[0]);
 }
 
+// Runs a script that may start a tier's seat counter at full capacity. Redis
+// alone can't tell a new tier from one whose data was lost, so the script
+// first answers UNSEEDED, and only if Postgres knows no order for the tier
+// does it run again with permission to start the counter. Otherwise the
+// answer is LOST: booking stops for a person instead of selling seats twice.
+async function evalWithSeedCheck(
+  script: string,
+  keys: string[],
+  args: string[],
+  eventId: string,
+  tierName: string
+): Promise<unknown[]> {
+  const first = await evalScript(script, keys, [...args, "0"]);
+  if (resultCode(first) !== "UNSEEDED") return first;
+  if (await tierHasOrders(eventId, tierName)) return ["LOST"];
+  return evalScript(script, keys, [...args, "1"]);
+}
+
 // Raw read, no reap side effect. Used internally by the transition
 // helpers and by reap itself — both already know a fresh reap pass
 // doesn't need to run again on their behalf, and going through the
@@ -608,7 +619,8 @@ async function readOrder(id: string): Promise<Order | undefined> {
 // gets ONE bounded cancellation attempt followed by a re-read — a cancel
 // 400 / non-success / timeout never itself produces succeeded or released
 // (the INV-01 fix). Inconclusive outcomes retain the allocation and are
-// flagged for the recovery phase rather than guessed.
+// flagged rather than guessed. A hold whose payment id was never saved cannot
+// be paid: it is closed in Postgres and released.
 //
 // Single-flight (reapInFlight) is kept as a per-instance OPTIMISATION so
 // one request's concurrent callers (e.g. GA + VIP availability read in
@@ -686,6 +698,11 @@ async function reapExpiredHolds(): Promise<void> {
       count: HOLD_EXPIRY_BATCH_SIZE,
     });
 
+    if (expiredIds.length === 0) return;
+    // With another account's key every payment would look unknown, so settle
+    // nothing until the settings are known to belong together.
+    if (!(await installationIsOurs())) return;
+
     for (const orderId of expiredIds) {
       let outcome: HoldOutcome;
       try {
@@ -713,6 +730,18 @@ async function reapExpiredHolds(): Promise<void> {
   }
 }
 
+async function installationIsOurs(): Promise<boolean> {
+  try {
+    const check = await withProviderBudget((timeoutMs) => installationMatches({ timeoutMs }));
+    if (!check.started) return false;
+    if (check.value) return true;
+    logEvent("error", "expiry.installation_mismatch");
+  } catch (err) {
+    logEvent("error", "expiry.installation_check_failed", { errorKind: errorKind(err) });
+  }
+  return false;
+}
+
 type HoldOutcome = "continue" | "budget_exhausted";
 
 // Resolves one expired hold, or leaves it safely retained. Every exit is one
@@ -723,35 +752,40 @@ type HoldOutcome = "continue" | "budget_exhausted";
 // bound provider evidence.
 async function reconcileExpiredHold(orderId: string): Promise<HoldOutcome> {
   const order = await readOrder(orderId);
-  if (!order || order.status !== "pending") {
-    // Already resolved elsewhere (a webhook, another pass, or a stale
-    // entry) — drop it so we stop re-checking.
+  if (!order) {
+    // The order's data is gone. It may have been paid, so a person must look.
+    await flagForReconciliation(orderId, "order_missing");
+    await redis.zrem(pendingHoldsKey(), orderId);
+    return "continue";
+  }
+  if (order.status !== "pending") {
+    // Already resolved elsewhere (a webhook or another pass) — drop it so we
+    // stop re-checking.
     await redis.zrem(pendingHoldsKey(), orderId);
     return "continue";
   }
 
-  // (A) No attached payment id. Absence of a payment id — or of the
-  // payment-attempt marker — is NOT evidence that no provider payment
-  // exists: creation may have succeeded before attachment failed, legacy
-  // orders never had the marker, and attach-then-clear can land between our
-  // read and our action. So this order is never released here: it is
-  // retained and flagged. The marker only refines the (diagnostic) reason.
-  // The dequeue re-checks inside Redis that the order is still pending with
-  // no payment id, so a payment id attached after our read leaves the hold
-  // in the index (HAS_PAYMENT) for a later pass to reconcile with the
-  // provider. Lazy expiry cannot produce new evidence for a payment-less
-  // order, so on success it moves to the reconciliation index; orphan
-  // recovery is deferred.
-  if (!order.paymentId) {
-    const attempted = await hasPaymentAttempt(orderId);
-    await retainAndDequeue(
-      orderId,
-      attempted ? "no_payment_id_attempt_marked" : "no_payment_id_unresolved",
-      true
-    );
-    return "continue";
+  // (A) No payment id in Redis. Postgres decides: closing the order succeeds
+  // only if no payment id was ever saved, and once closed none can be. The
+  // buyer gets a payment's secret only after its id is saved, so a closed
+  // order cannot be paid and its seats are free. If an id was saved but not
+  // copied here (a crash in between), copy it and carry on as usual. If
+  // Postgres does not answer this throws, and the hold stays for a later pass.
+  let paymentId = order.paymentId;
+  if (!paymentId) {
+    if ((await closePaymentOrder(order)) === "closed") {
+      const freed = await transitionOrder(orderId, "pending", "expired", true, { requireNoPaymentId: true });
+      if (freed === "error") await retainAndDequeue(orderId, "expiry_release_failed");
+      if (freed === "has_payment") await flagForReconciliation(orderId, "closed_order_has_payment");
+      return "continue";
+    }
+    paymentId = (await readPaymentOrder(orderId))?.paymentId ?? undefined;
+    if (!paymentId || (await attachPaymentId(orderId, paymentId)) === "conflict") {
+      await retainAndDequeue(orderId, "payment_attach_conflict");
+      return "continue";
+    }
+    order.paymentId = paymentId;
   }
-  const paymentId = order.paymentId;
 
   // (B) Reconcile against authoritative provider state.
   const firstRead = await withProviderBudget((timeoutMs) =>
@@ -765,7 +799,7 @@ async function reconcileExpiredHold(orderId: string): Promise<HoldOutcome> {
     await deferHold(orderId);
     return "continue";
   }
-  if (first.result === "retained" || first.result === "conflict") {
+  if (first.result === "unmatched_money" || first.result === "conflict") {
     // applyDecision already recorded the flag (and index entry).
     await redis.zrem(pendingHoldsKey(), orderId);
     return "continue";
@@ -780,16 +814,7 @@ async function reconcileExpiredHold(orderId: string): Promise<HoldOutcome> {
   // (C) Still non-terminal: attempt ONE cancellation, then re-read. The
   // cancel response never decides the outcome; only the authoritative
   // re-read does.
-  const cancel = await withProviderBudget((timeoutMs) =>
-    hyperswitchFetch(
-      `/payments/${paymentId}/cancel`,
-      { method: "POST", body: JSON.stringify({ cancellation_reason: "hold_expired" }) },
-      { timeoutMs }
-    ).then(
-      () => "responded" as const,
-      () => "unknown" as const
-    )
-  );
+  const cancel = await withProviderBudget((timeoutMs) => cancelPayment(paymentId, { timeoutMs }));
   if (!cancel.started) return "budget_exhausted";
   if (cancel.value === "unknown") {
     // Timeout / transport failure: we cannot tell whether the provider
@@ -819,16 +844,19 @@ async function reconcileExpiredHold(orderId: string): Promise<HoldOutcome> {
     await deferHold(orderId);
     return "continue";
   }
-  if (second.result === "retained" || second.result === "conflict") {
+  if (second.result === "unmatched_money" || second.result === "conflict") {
     await redis.zrem(pendingHoldsKey(), orderId);
     return "continue";
   }
-  // Still non-terminal (or anomalous) after a cancellation: retain, flag,
-  // and move to the reconciliation index.
-  await retainAndDequeue(
-    orderId,
-    second.result === "not_final" ? "cancel_then_not_final" : reconcileResultReason(second)
-  );
+  if (second.result === "not_final") {
+    // Stripe would not cancel it, but it isn't settled either (for example
+    // still processing). It will settle, so a later pass looks again.
+    await flagForReconciliation(orderId, "cancel_then_not_final");
+    await deferHold(orderId);
+    return "continue";
+  }
+  // An anomaly: retain, flag, and move to the reconciliation index.
+  await retainAndDequeue(orderId, reconcileResultReason(second));
   return "continue";
 }
 
@@ -838,10 +866,12 @@ export async function getRemainingInventory(
   totalInventory: number
 ): Promise<number> {
   await reapExpiredHolds();
-  const result = await evalScript(
+  const result = await evalWithSeedCheck(
     READ_AVAILABILITY_SCRIPT,
     [inventoryKey(eventId, tierName), inventoryInitKey(eventId, tierName)],
-    [String(totalInventory), String(MAX_INVENTORY)]
+    [String(totalInventory), String(MAX_INVENTORY)],
+    eventId,
+    tierName
   );
   const code = resultCode(result);
   if (code === "LOST") {
@@ -876,7 +906,7 @@ export async function getRemainingInventory(
 // idempotency (a fresh HTTP checkout still mints a new order id).
 //
 // The order must carry its guest owner (order.ownerHash), its booking
-// attempt (attemptId), and its provider payment identity (paymentRequestId).
+// attempt (attemptId), and its show date (eventDate).
 // Without them the script refuses ("error"); a replay by a different owner
 // is "conflict"; an attempt already bound to another order is
 // "attempt_exists" / "attempt_conflict" (see reserveBookingAttempt for the
@@ -899,7 +929,7 @@ export async function reserveBookingAttempt(
   totalInventory: number
 ): Promise<ReserveOutcome> {
   await reapExpiredHolds();
-  const result = await evalScript(
+  const result = await evalWithSeedCheck(
     RESERVE_AND_CREATE_SCRIPT,
     [
       inventoryKey(order.eventId, order.tierName),
@@ -909,7 +939,9 @@ export async function reserveBookingAttempt(
       guestOrdersKey(order.ownerHash ?? ""),
       bookingAttemptKey(order.ownerHash ?? "", order.attemptId ?? ""),
     ],
-    [JSON.stringify(order), String(totalInventory), String(MAX_INVENTORY), redisKeyPrefix()]
+    [JSON.stringify(order), String(totalInventory), String(MAX_INVENTORY), redisKeyPrefix()],
+    order.eventId,
+    order.tierName
   );
   const code = resultCode(result);
   if (code === "OK") return { result: "created" };
@@ -992,9 +1024,8 @@ export async function updateOrderStatus(id: string, status: OrderStatus): Promis
 // duplicate/retried/concurrent refund returns false (already refunded,
 // or not in a refundable state) and causes no second release. This is
 // the local idempotency guard the refund route relies on. It does NOT
-// make the provider-side refund idempotent — two concurrent refund
-// requests can still each reach Hyperswitch (deferred to a later
-// subphase); this guarantee is only about local inventory accounting.
+// make the refund at Stripe idempotent; this guarantee is only about local
+// inventory accounting.
 export async function markOrderRefunded(id: string): Promise<boolean> {
   return (await transitionOrder(id, "succeeded", "refunded", true)) === "applied";
 }
@@ -1126,41 +1157,6 @@ export async function getReconciliationFlag(orderId: string): Promise<ReconcileF
   return (await redis.get<ReconcileFlag>(reconcileKey(orderId))) ?? null;
 }
 
-// Set just before a provider payment is created, cleared once its id is
-// attached. DIAGNOSTIC ONLY: expiry records whether it was present in the
-// flag reason, but its absence is never treated as proof that no payment
-// exists (legacy orders never had it, and attach-then-clear can race with
-// an expiry read).
-export async function markPaymentAttempt(orderId: string): Promise<void> {
-  await redis.set(paymentAttemptKey(orderId), "1", { ex: PAYMENT_ATTEMPT_TTL_SECONDS });
-}
-
-export async function clearPaymentAttempt(orderId: string): Promise<void> {
-  await redis.del(paymentAttemptKey(orderId));
-}
-
-// Claims the payment-creation lease for an order; returns a token to release
-// it with, or null when another request holds it.
-export async function claimPaymentLease(orderId: string, ttlMs: number): Promise<string | null> {
-  const token = randomUUID();
-  const ok = await redis.set(paymentLeaseKey(orderId), token, { nx: true, px: ttlMs });
-  return ok === "OK" ? token : null;
-}
-
-// Releases the lease only if this token still holds it (a lapsed lease
-// re-claimed by another request is left alone).
-export async function releasePaymentLease(orderId: string, token: string): Promise<void> {
-  await redis.eval(
-    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
-    [paymentLeaseKey(orderId)],
-    [token]
-  );
-}
-
-async function hasPaymentAttempt(orderId: string): Promise<boolean> {
-  return (await redis.exists(paymentAttemptKey(orderId))) === 1;
-}
-
 // ---------------------------------------------------------------------------
 // Shared reconciliation: map AUTHORITATIVE provider state onto the local
 // order using the same binding (payment-policy) and the same atomic
@@ -1171,7 +1167,9 @@ async function hasPaymentAttempt(orderId: string): Promise<boolean> {
 export type ReconcileResult =
   | { result: "paid" }
   | { result: "released" }
-  | { result: "retained"; reason: string }
+  // Paid at Stripe, but not for an order that can take it. Flagged for a
+  // person, never dropped.
+  | { result: "unmatched_money"; reason: string }
   | { result: "not_final"; reason: string }
   | { result: "conflict"; current: OrderStatus }
   | { result: "not_ready"; reason: string }
@@ -1187,14 +1185,9 @@ export function reconcileResultReason(r: ReconcileResult): string {
 }
 
 // Applies the single transition a decision justifies, atomically, and
-// records reconciliation for the outcomes that leave the order unresolved
-// without a transition (a retained failed payment) or that collide with an
-// already-terminal order (a late conflict). Uses readOrder (no reap).
+// records reconciliation for outcomes that collide with an already-terminal
+// order (a late conflict). Uses readOrder (no reap).
 async function applyDecision(order: Order, decision: Decision): Promise<ReconcileResult> {
-  if (decision.action === "retain") {
-    await flagForReconciliation(order.id, decision.reason);
-    return { result: "retained", reason: decision.reason };
-  }
   if (decision.action === "pending") {
     // Non-terminal: no guessed terminal outcome. Caller decides whether to
     // retry (webhook / status) or attempt cancellation (expiry).
@@ -1222,22 +1215,33 @@ export async function reconcileRetrievedPayment(
   pp: ProviderPayment,
   requestedPaymentId: string
 ): Promise<ReconcileResult> {
-  const orderId = typeof pp.metadata?.orderId === "string" ? pp.metadata.orderId : "";
+  const orderId = pp.orderId;
   if (!orderId) return { result: "mismatch", reason: "no_order_association" };
+  if (!UUID_RE.test(orderId)) return { result: "mismatch", reason: "malformed_order_id" };
   const order = await readOrder(orderId); // no reap
-  if (!order) return { result: "mismatch", reason: "unknown_order" };
+  if (!order) return notThisOrder(pp, "unknown_order");
   const bound = bindPaymentToOrder(order, pp, requestedPaymentId);
-  if (bound.kind === "retry") return { result: "not_ready", reason: bound.reason };
-  if (bound.kind === "reject") return { result: "mismatch", reason: bound.reason };
-  return applyDecision(order, await decideForPayment(pp));
+  if (bound.kind === "reject") return notThisOrder(pp, bound.reason);
+  if (bound.kind === "retry") {
+    // Not copied to Redis yet, unless Postgres closed the order for good.
+    const row = await readPaymentOrder(orderId);
+    if (row?.closed) return notThisOrder(pp, `order_${row.closed}`);
+    return { result: "not_ready", reason: bound.reason };
+  }
+  return applyDecision(order, decideFromStatus(pp.status));
 }
 
-// The status decision for a bound payment. Only a FAILED payment needs more
-// than its status: it is final (and its seats released) only when its
-// profile has manual retry off — see failedPaymentFinality.
-async function decideForPayment(pp: ProviderPayment, options?: ProviderRequestOptions): Promise<Decision> {
-  if (pp.status !== "failed") return decideFromStatus(pp.status);
-  return decideFromStatus(pp.status, (await failedPaymentFinality(pp, options)) === "final");
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// A payment that names one of our orders but can't be applied to it. Unpaid,
+// it means nothing. Paid, it is somebody's money: record it for a person.
+async function notThisOrder(pp: ProviderPayment, reason: string): Promise<ReconcileResult> {
+  if (pp.status !== "succeeded" || !pp.orderId || !UUID_RE.test(pp.orderId)) {
+    return { result: "mismatch", reason };
+  }
+  await flagForReconciliation(pp.orderId, `money_without_order_${reason}`);
+  logEvent("error", "payment.unmatched_money", { orderId: pp.orderId, reason });
+  return { result: "unmatched_money", reason };
 }
 
 // Retrieve + reconcile by payment id. Used by the webhook (which has only a
@@ -1267,12 +1271,9 @@ async function reconcileKnownOrder(
       : { result: "transient", reason: "provider_unavailable" };
   }
   const bound = bindPaymentToOrder(order, retrieved.payment, paymentId);
-  if (bound.kind === "reject") return { result: "mismatch", reason: bound.reason };
+  if (bound.kind === "reject") return notThisOrder(retrieved.payment, bound.reason);
   if (bound.kind === "retry") return { result: "not_ready", reason: bound.reason };
-  return applyDecision(
-    order,
-    await decideForPayment(retrieved.payment, { timeoutMs: FAILED_FINALITY_EXPIRY_TIMEOUT_MS })
-  );
+  return applyDecision(order, decideFromStatus(retrieved.payment.status));
 }
 
 // Lightweight "how much interest is this event getting right now"

@@ -1,7 +1,7 @@
 // Fetch-level fault injection for integration tests. Both things the app
 // talks to go through the global fetch: each Redis command is its own
 // Upstash REST request (the basis tests/helpers/race.ts relies on), and every
-// provider call goes through lib/hyperswitch. Wrapping fetch therefore lets a
+// Stripe call goes through lib/stripe. Wrapping fetch therefore lets a
 // test fail or interleave one specific command deterministically, without
 // depending on module/singleton identity. Each helper returns a disposer; the
 // integration setup also reinstalls the loopback guard after every test.

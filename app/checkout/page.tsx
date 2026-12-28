@@ -3,37 +3,42 @@
 import { Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
-import { loadHyper } from "@juspay-tech/hyper-js";
-import {
-  HyperElements,
-  UnifiedCheckout,
-  useHyper,
-  useWidgets,
-} from "@juspay-tech/react-hyper-js";
+// The "pure" entry: the package's main entry fetches Stripe.js as soon as it
+// is imported, on every visit to this page.
+import { loadStripe } from "@stripe/stripe-js/pure";
+import type {
+  Stripe,
+  StripeElementsOptionsClientSecret,
+  StripeError,
+  StripePaymentElementOptions,
+} from "@stripe/stripe-js";
+import { Elements, PaymentElement, useElements, useStripe } from "@stripe/react-stripe-js";
 import { getEvent } from "@/lib/events";
-import { formatCents } from "@/lib/format";
+import { formatCents, formatEventDate } from "@/lib/format";
 import { BROWSE_ONLY_NOTE, ensureGuestSession, newBookingAttemptId } from "@/lib/guest-client";
 import { Icon } from "@/components/Icon";
 
-// Load Hyper lazily and once: only when a booking is ready to pay. A page
+// Load Stripe lazily and once: only when a booking is ready to pay. A page
 // that never gets that far — the browse-only demo, a refused or failed
-// booking — therefore never loads the SDK or contacts Hyperswitch, and a
-// missing publishable key cannot crash the page at module load. Browser
-// only: loadHyper touches `document`.
-const PUBLISHABLE_KEY = process.env.NEXT_PUBLIC_HYPERSWITCH_PUBLISHABLE_KEY;
-let hyperPromise: ReturnType<typeof loadHyper> | null = null;
-function getHyper(): ReturnType<typeof loadHyper> | null {
-  if (!hyperPromise && typeof window !== "undefined" && PUBLISHABLE_KEY) {
-    hyperPromise = loadHyper(PUBLISHABLE_KEY, { env: "SANDBOX" });
+// booking — therefore never contacts Stripe, and a missing publishable key
+// cannot crash the page. Only a test-mode key is ever used. A failed load
+// resolves to null, which the page reports.
+const PUBLISHABLE_KEY = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY;
+let stripePromise: Promise<Stripe | null> | null = null;
+function getStripe(): Promise<Stripe | null> | null {
+  if (!stripePromise && typeof window !== "undefined" && PUBLISHABLE_KEY?.startsWith("pk_test_")) {
+    stripePromise = loadStripe(PUBLISHABLE_KEY, {
+      // No floating test-mode helper on top of the page.
+      developerTools: { assistant: { enabled: false } },
+    }).catch(() => null);
   }
-  return hyperPromise;
+  return stripePromise;
 }
 
-// Matches the widget's built-in dark theme to the app's own palette,
-// so the hosted card iframe doesn't drop in as a bright rectangle on
-// an otherwise dark page.
-const HYPER_APPEARANCE = {
-  theme: "midnight",
+// Matches Stripe's dark theme to the app's own palette, so the card form
+// doesn't drop in as a bright rectangle on an otherwise dark page.
+const STRIPE_APPEARANCE: StripeElementsOptionsClientSecret["appearance"] = {
+  theme: "night",
   variables: {
     colorPrimary: "#ff5a29",
     colorBackground: "#1d1a22",
@@ -43,24 +48,48 @@ const HYPER_APPEARANCE = {
   },
 };
 
-// How long to wait for the widget's confirm call before handing the shopper
-// to the confirmation page, which reports the provider-verified outcome.
-const CONFIRM_WATCHDOG_MS = 45_000;
+// Cards only: a wallet would offer the visitor's real saved cards.
+const PAYMENT_ELEMENT_OPTIONS: StripePaymentElementOptions = {
+  wallets: { applePay: "never", googlePay: "never", link: "never" },
+};
 
-// The widget's own error text can be a raw provider message. Keep ordinary
-// card messages (they tell the shopper what to fix) and replace the rest.
-function friendlyPaymentError(message: string | undefined): string {
-  if (!message || message.length > 160 || /manual_retry|status failed|client_secret/i.test(message)) {
-    return "That payment didn't go through.";
-  }
-  return message;
+// When paying takes this long, offer the order page. Never leave by itself:
+// the buyer may still be answering their bank's check.
+const SLOW_PAYMENT_MS = 45_000;
+
+interface PaymentProblem {
+  message: string;
+  detail: string;
 }
 
-// Hyperswitch sandbox test cards, from the provider's published list for its
-// dummy connector (the sandbox's test processor). No real money moves.
+// Stripe writes the messages of card and form errors for shoppers. Any other
+// error is about the request itself: its text stays off the page, and it
+// doesn't prove how the payment ended.
+function describePaymentError(error: Pick<StripeError, "type" | "message"> | null): PaymentProblem {
+  if (error?.type === "validation_error") {
+    return {
+      message: error.message ?? "Some card details are missing or wrong.",
+      detail: "Nothing was charged. Correct the card details above and pay again.",
+    };
+  }
+  if (error?.type === "card_error") {
+    return {
+      message: error.message ?? "Your card was declined.",
+      detail:
+        "You haven't been charged, and your tickets are still held for you. Try again above, with this card or another one, until the timer runs out.",
+    };
+  }
+  return {
+    message: "We couldn't confirm that payment.",
+    detail:
+      "Your tickets are still held until the timer runs out. It's safe to try again above: this booking can only be paid once.",
+  };
+}
+
+// Stripe's published test cards. No real money moves.
 const TEST_CARDS = [
   { label: "Payment succeeds", number: "4242 4242 4242 4242" },
-  { label: "Payment is declined", number: "4000 0000 0000 0002" },
+  { label: "Card is declined", number: "4000 0000 0000 0002" },
 ];
 
 function SandboxCardHelp() {
@@ -78,9 +107,13 @@ function SandboxCardHelp() {
 
   return (
     <div className="mb-5 rounded-sm border border-acid/40 bg-acid/[0.06] p-4">
-      <p className="font-body text-sm font-semibold text-acid">Sandbox payment — no real money</p>
+      <p className="font-body text-sm font-semibold text-acid">Test payment — no real money</p>
       <p className="mt-1 font-body text-sm text-text-muted">
         Use a test card with any future expiry and any 3-digit CVC. Don&apos;t enter a real card.
+      </p>
+      <p className="mt-2 font-body text-sm text-text-muted">
+        If a card is declined, nothing is charged and your tickets stay held. You can try
+        another card right here until the timer runs out.
       </p>
       <ul className="mt-3 divide-y divide-ink-line border-y border-ink-line">
         {TEST_CARDS.map((card) => (
@@ -114,6 +147,7 @@ interface OrderCreateResponse {
   holdExpiresAt: number;
   feeCents: number;
   amountCents: number;
+  eventDate: string;
 }
 
 // What one checkout attempt resolved to (see POST /api/orders).
@@ -122,6 +156,7 @@ type BookingResult =
   | { kind: "pending"; orderId?: string; holdExpiresAt?: number; refused?: boolean }
   | { kind: "conflict"; message: string }
   | { kind: "closed"; orderId: string; orderStatus: string }
+  | { kind: "given_up"; holdExpiresAt?: number }
   | { kind: "error"; message: string }
   | { kind: "browse_only" };
 
@@ -193,6 +228,10 @@ async function createBooking(
         return { kind: "conflict", message: String(data.error ?? "This booking can't be changed") };
       case "attempt_closed":
         return { kind: "closed", orderId: String(data.orderId), orderStatus: String(data.orderStatus) };
+      case "attempt_given_up":
+        // Payment could not be set up after several tries on the server. The
+        // answer is final for this attempt, so it is never sent again.
+        return { kind: "given_up", holdExpiresAt: data.holdExpiresAt as number | undefined };
       case "payment_setup_failed":
         // The provider refused this attempt's payment setup, but the seats
         // stay held for it (a refusal does not prove no payment exists). Do
@@ -218,6 +257,18 @@ function checkoutHref(eventId: string, tierName: string, quantity: number, attem
   return `/checkout?${params.toString()}`;
 }
 
+// The order page shows only what the server has confirmed with Stripe.
+function OrderLink({ orderId }: { orderId: string }) {
+  return (
+    <Link
+      href={`/confirmation/${encodeURIComponent(orderId)}`}
+      className="mt-4 block underline underline-offset-4"
+    >
+      Check your order
+    </Link>
+  );
+}
+
 function CheckoutContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -233,6 +284,7 @@ function CheckoutContent() {
   const [result, setResult] = useState<BookingResult | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
+  const [paying, setPaying] = useState(false);
   const order = result?.kind === "ready" ? result.order : null;
 
   // A checkout URL without a booking attempt (an old link, or typed by hand)
@@ -297,7 +349,7 @@ function CheckoutContent() {
   const holdExpiresAt =
     result?.kind === "ready"
       ? result.order.holdExpiresAt
-      : result?.kind === "pending"
+      : result?.kind === "pending" || result?.kind === "given_up"
         ? result.holdExpiresAt
         : undefined;
   useEffect(() => {
@@ -340,7 +392,7 @@ function CheckoutContent() {
   if (result?.kind === "error") {
     return (
       <StatusCard title="Couldn't reserve those tickets" tone="flame">
-        {result.message}. Nothing was charged.
+        {result.message}.
         {newBookingLink}
       </StatusCard>
     );
@@ -363,6 +415,15 @@ function CheckoutContent() {
         </StatusCard>
       );
     }
+    if (result.orderStatus === "pending") {
+      return (
+        <StatusCard title="We're still checking this booking" tone="muted">
+          Its hold ran out, and Stripe hasn&apos;t told us yet how the payment ended. If you paid,
+          your ticket will show up on your order page. Please look there before you book again.
+          <OrderLink orderId={result.orderId} />
+        </StatusCard>
+      );
+    }
     return (
       <StatusCard title="This booking has ended" tone="flame">
         {result.orderStatus === "expired"
@@ -370,6 +431,25 @@ function CheckoutContent() {
           : "Its payment didn't go through."}{" "}
         These tickets aren&apos;t reserved for you any more.
         {newBookingLink}
+      </StatusCard>
+    );
+  }
+
+  if (result?.kind === "given_up") {
+    return (
+      <StatusCard title="We couldn't set up payment for this booking" tone="flame">
+        We tried several times and it didn&apos;t work, so this booking can&apos;t be paid.
+        Nothing was charged.
+        {secondsLeft
+          ? ` Its tickets go back on sale in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}.`
+          : ""}{" "}
+        You can start a new booking right away.
+        <Link
+          href={`/events/${event.id}`}
+          className="mt-4 block w-fit bg-flame px-4 py-2 font-display text-sm font-bold tracking-wide text-ink no-underline"
+        >
+          START A NEW BOOKING
+        </Link>
       </StatusCard>
     );
   }
@@ -382,8 +462,8 @@ function CheckoutContent() {
       >
         Your tickets stay reserved for this booking
         {secondsLeft !== null ? ` (${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")} left)` : ""}
-        . We haven&apos;t charged anything. Try again to pick up this same
-        booking — trying again never books twice.
+        . Try again to pick up this same booking — trying again never books
+        twice. If you already paid, your ticket will show up on your order page.
         <button
           type="button"
           onClick={() => {
@@ -394,7 +474,7 @@ function CheckoutContent() {
         >
           TRY AGAIN
         </button>
-        {newBookingLink}
+        {result.orderId && <OrderLink orderId={result.orderId} />}
       </StatusCard>
     );
   }
@@ -407,13 +487,17 @@ function CheckoutContent() {
     );
   }
 
-  const expired = secondsLeft !== null && secondsLeft <= 0;
+  // A payment already on its way when the timer hits zero is left to finish:
+  // taking the form away would hide how it ended.
+  const expired = secondsLeft !== null && secondsLeft <= 0 && !paying;
 
   if (expired) {
     return (
       <StatusCard title="Your hold just expired" tone="flame">
-        Ten minutes ran out, so we released those tickets back to other
-        buyers. No charge was made — head back to grab a new hold.
+        Ten minutes ran out, so those tickets go back to other buyers. If you
+        didn&apos;t finish paying, you won&apos;t be charged. If you did, your ticket
+        will show up on your order page.
+        <OrderLink orderId={order.orderId} />
         <Link
           href={`/events/${event.id}`}
           className="mt-4 inline-block bg-flame px-4 py-2 font-display text-sm font-bold tracking-wide text-ink no-underline"
@@ -429,7 +513,7 @@ function CheckoutContent() {
   const urgent = secondsLeft !== null && secondsLeft <= 60;
   const clock = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
   const subtotalCents = order.amountCents - order.feeCents;
-  const hyper = getHyper();
+  const stripe = getStripe();
 
   return (
     <div>
@@ -460,6 +544,7 @@ function CheckoutContent() {
         <p className="font-mono text-xs text-text-faint">
           {event.artist} · {event.venue}
         </p>
+        <p className="mt-1 font-mono text-xs text-text-muted">{formatEventDate(order.eventDate, event.venueTimeZone)}</p>
 
         <div className="mt-4 space-y-2 border-t border-dashed border-ink-line pt-4 font-mono text-sm">
           <div className="flex items-center justify-between">
@@ -485,23 +570,21 @@ function CheckoutContent() {
       </div>
 
       <div className="mt-6 border border-ink-line bg-ink-raised p-5">
-        {hyper ? (
-          <HyperElements
-            options={{ clientSecret: order.clientSecret, appearance: HYPER_APPEARANCE }}
-            hyper={hyper}
-          >
-            <PaymentForm
-              total={formatCents(order.amountCents)}
-              orderId={order.orderId}
-              eventId={event.id}
-              eventName={event.name}
-            />
-          </HyperElements>
+        {stripe ? (
+          <StripePayment
+            stripe={stripe}
+            clientSecret={order.clientSecret}
+            total={formatCents(order.amountCents)}
+            orderId={order.orderId}
+            eventId={event.id}
+            eventName={event.name}
+            onPayingChange={setPaying}
+          />
         ) : (
           <p className="font-body text-sm text-text-muted">
-            The payment widget isn&apos;t configured on this deployment
-            (missing publishable key), so this booking can&apos;t be paid
-            here. Your seats stay held until the hold runs out.
+            The payment form isn&apos;t set up on this deployment (it needs a
+            Stripe test-mode publishable key), so this booking can&apos;t be
+            paid here. Your seats stay held until the hold runs out.
           </p>
         )}
       </div>
@@ -546,108 +629,137 @@ function StatusCard({
   );
 }
 
+interface PaymentProps {
+  total: string;
+  orderId: string;
+  eventId: string;
+  eventName: string;
+  // True from pressing Pay until the payment is known to have not gone through.
+  onPayingChange: (paying: boolean) => void;
+}
+
+function StripePayment({
+  stripe,
+  clientSecret,
+  ...form
+}: PaymentProps & { stripe: Promise<Stripe | null>; clientSecret: string }) {
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Memoized: the countdown re-renders this every second, and Elements reacts
+  // to a new options object.
+  const options = useMemo<StripeElementsOptionsClientSecret>(
+    () => ({ clientSecret, appearance: STRIPE_APPEARANCE, loader: "never" }),
+    [clientSecret]
+  );
+
+  useEffect(() => {
+    let active = true;
+    stripe.then((loaded) => {
+      if (active && !loaded) setLoadFailed(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [stripe]);
+
+  if (loadFailed) {
+    return (
+      <p role="alert" className="font-body text-sm text-text-muted">
+        The payment form couldn&apos;t load. Nothing was charged, and your tickets stay held
+        until the timer runs out. Reload this page to try again.
+      </p>
+    );
+  }
+
+  return (
+    <Elements stripe={stripe} options={options}>
+      <PaymentForm {...form} onLoadError={() => setLoadFailed(true)} />
+    </Elements>
+  );
+}
+
 function PaymentForm({
   total,
   orderId,
   eventId,
   eventName,
-}: {
-  total: string;
-  orderId: string;
-  eventId: string;
-  eventName: string;
-}) {
-  const hyper = useHyper();
-  const widgets = useWidgets();
+  onPayingChange,
+  onLoadError,
+}: PaymentProps & { onLoadError: () => void }) {
+  const stripe = useStripe();
+  const elements = useElements();
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  // The hosted card form can take many seconds to appear (observed ~20 s in
-  // the sandbox). Pay stays disabled, with a visible loading line, until the
-  // widget reports it is ready, so a shopper cannot submit an empty form.
-  const [widgetReady, setWidgetReady] = useState(false);
-  const confirmationHref = `/confirmation/${encodeURIComponent(orderId)}`;
+  const [problem, setProblem] = useState<PaymentProblem | null>(null);
+  const [isSlow, setIsSlow] = useState(false);
+  // Stripe's form takes a moment to appear. Pay stays disabled, with a
+  // visible loading line, until it reports it is ready, so a shopper cannot
+  // submit an empty form.
+  const [formReady, setFormReady] = useState(false);
 
-  // Wallet payment methods (PayPal, GPay, Apple Pay) render as their own
-  // button inside the widget and handle their own click-to-redirect
-  // internally — they don't go through handleSubmit/confirmPayment below
-  // at all, so confirmParams.return_url never reaches them. Hyperswitch
-  // docs call walletReturnUrl a mandatory option for these flows; without
-  // it, a wallet button has nowhere valid to send the shopper back to.
-  // Memoized so the widget doesn't see a new options object (and
-  // potentially reset) on every unrelated re-render (isSubmitting, etc).
-  //
   // Every return lands on the order's own confirmation page, keyed by our
-  // order id in the PATH (never a provider id, and never a query parameter
-  // that the provider's own appended return parameters could disturb).
-  // Access there is checked against this browser's guest session.
-  const returnUrl = `${window.location.origin}/confirmation/${encodeURIComponent(orderId)}`;
-  const unifiedCheckoutOptions = useMemo(
-    () => ({
-      wallets: {
-        walletReturnUrl: returnUrl,
-      },
-    }),
-    [returnUrl]
-  );
+  // order id in the PATH (never a Stripe id, and never a query parameter that
+  // Stripe's own appended return parameters could disturb). Access there is
+  // checked against this browser's guest session.
+  const confirmationHref = `/confirmation/${encodeURIComponent(orderId)}`;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!hyper || !widgets) return;
+    if (!stripe || !elements) return;
 
     setIsSubmitting(true);
-    setErrorMessage(null);
+    onPayingChange(true);
+    setProblem(null);
 
     // redirect: "if_required" keeps the shopper on this page unless the
-    // connector needs a redirect (e.g. a 3DS challenge).
-    //
-    // The widget's promise has been seen to never settle when the provider's
-    // edge rejects the confirm request. After CONFIRM_WATCHDOG_MS the shopper
-    // is sent to the confirmation page anyway: it shows only the outcome the
-    // server has verified with the provider, never an assumed one.
-    let settled = false;
-    const watchdog = setTimeout(() => {
-      if (!settled) router.push(confirmationHref);
-    }, CONFIRM_WATCHDOG_MS);
-    let error: { message?: string } | undefined;
+    // payment needs to go through another site.
+    const slowTimer = setTimeout(() => setIsSlow(true), SLOW_PAYMENT_MS);
+    let error: StripeError | null = null;
     try {
-      ({ error } = await hyper.confirmPayment({
-        elements: widgets,
-        confirmParams: {
-          return_url: returnUrl,
-        },
+      const outcome = await stripe.confirmPayment({
+        elements,
+        confirmParams: { return_url: `${window.location.origin}${confirmationHref}` },
         redirect: "if_required",
-      }));
-    } catch {
-      error = {};
-    } finally {
-      settled = true;
-      clearTimeout(watchdog);
-    }
-
-    if (error) {
-      // An error can mean "fix the card details" or "the payment ended". Ask
-      // the server for the verified order state: if the booking is no longer
-      // payable, the confirmation page explains what happened.
-      const status = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, { cache: "no-store" })
-        .then((res) => (res.ok ? (res.json() as Promise<{ status?: string }>) : null))
-        .catch(() => null);
-      if (status?.status && status.status !== "pending") {
+      });
+      if (!outcome.error) {
         router.push(confirmationHref);
         return;
       }
-      setIsSubmitting(false);
-      setErrorMessage(friendlyPaymentError(error.message));
-      return;
+      error = outcome.error;
+    } catch {
+      // Threw instead of answering: treated like an error of unknown outcome.
+    } finally {
+      clearTimeout(slowTimer);
+      setIsSlow(false);
     }
 
-    router.push(confirmationHref);
+    // An error can mean "try again" or "this booking is over" (already paid,
+    // or its hold ended). Form errors never reached Stripe. For the rest, ask
+    // the server for the verified order state: if the booking is no longer
+    // payable, the confirmation page explains what happened.
+    if (error?.type !== "validation_error") {
+      const paymentStatus = error?.payment_intent?.status;
+      const order = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, { cache: "no-store" })
+        .then((res) => (res.ok ? (res.json() as Promise<{ status?: string }>) : null))
+        .catch(() => null);
+      if (
+        paymentStatus === "succeeded" ||
+        paymentStatus === "processing" ||
+        (order?.status && order.status !== "pending")
+      ) {
+        router.push(confirmationHref);
+        return;
+      }
+    }
+    // The same form stays usable: Stripe accepts another card for this payment.
+    setProblem(describePaymentError(error));
+    setIsSubmitting(false);
+    onPayingChange(false);
   };
 
   return (
     <form onSubmit={handleSubmit}>
       <SandboxCardHelp />
-      {!widgetReady && (
+      {!formReady && (
         <div role="status" className="mb-4">
           <div aria-hidden className="space-y-3 motion-safe:animate-pulse">
             <div className="h-12 rounded-sm bg-ink-line/70" />
@@ -659,44 +771,54 @@ function PaymentForm({
           </div>
           <p className="mt-3 flex items-center gap-2 font-body text-sm text-text-muted">
             <span className="spinner" aria-hidden /> Loading the secure payment form from
-            Hyperswitch — this can take a few seconds.
+            Stripe — this can take a few seconds.
           </p>
         </div>
       )}
-      <UnifiedCheckout
-        id="unified-checkout"
-        options={unifiedCheckoutOptions}
-        onReady={() => setWidgetReady(true)}
+      <PaymentElement
+        id="payment-element"
+        options={PAYMENT_ELEMENT_OPTIONS}
+        onReady={() => setFormReady(true)}
+        onLoadError={onLoadError}
       />
       <button
         type="submit"
-        disabled={isSubmitting || !widgetReady}
+        disabled={isSubmitting || !formReady}
         className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 bg-flame py-3 text-center font-display text-lg font-bold tracking-wide text-ink transition-[transform,filter] duration-150 hover:-translate-y-0.5 hover:brightness-110 active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0 disabled:hover:brightness-100"
       >
         {isSubmitting && <span className="spinner" aria-hidden />}
         {isSubmitting ? "PROCESSING…" : `PAY ${total}`}
       </button>
 
-      {errorMessage && (
-        <div className="mt-3 border border-flame-dim/50 bg-flame/10 p-3">
-          <p className="font-mono text-xs font-bold text-flame">
-            {errorMessage}
-          </p>
+      {isSubmitting && isSlow && (
+        <p role="status" className="mt-3 font-body text-sm text-text-muted">
+          This is taking longer than usual. If your bank is asking you to confirm, finish that first.
+          Otherwise,{" "}
+          <Link href={confirmationHref} className="text-text underline underline-offset-2">
+            check your order
+          </Link>
+          . It shows only what Stripe has confirmed.
+        </p>
+      )}
+
+      {problem && (
+        <div role="alert" className="mt-3 border border-flame-dim/50 bg-flame/10 p-3">
+          <p className="font-mono text-xs font-bold text-flame">{problem.message}</p>
           <p className="mt-1 font-body text-xs text-text-muted">
-            Give it another try above with a different card, or{" "}
+            {problem.detail} Or{" "}
             <Link
               href={`/events/${eventId}`}
               className="text-text underline underline-offset-2"
             >
               head back to {eventName}
             </Link>
-            . You haven&apos;t been charged.
+            .
           </p>
         </div>
       )}
 
       <p className="mt-3 text-center font-mono text-xs tracking-wide text-text-faint">
-        PAYMENTS SECURED BY HYPERSWITCH
+        PAYMENTS BY STRIPE · TEST MODE
       </p>
     </form>
   );

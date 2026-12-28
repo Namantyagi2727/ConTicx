@@ -11,14 +11,10 @@ export const DEMAND_DISPLAY_THRESHOLD = 3; // don't show the badge below this â€
 // scripts to reject out-of-range or unsafe values before any write.
 export const MAX_INVENTORY = 1_000_000_000;
 
-// Retention for the webhook-event dedup marker (see the Hyperswitch webhook
-// handler). Hyperswitch retries an undelivered webhook for up to 24 hours,
-// so the "already processed" marker must outlive that window for a late
-// retry of an already-handled delivery to be recognized and skipped; after
-// that it expires so the keyspace does not grow without bound. 7 days = the
-// 24h retry window plus generous slack. The marker is an optimization to
-// skip duplicate provider reads, NOT the mechanism that prevents duplicate
-// business effects â€” the atomic Phase 1B.1 transitions are.
+// How long a handled webhook event id is remembered. Stripe retries for up to
+// three days (three times over a few hours in test mode), so a week covers
+// every retry. The marker only saves a repeated read at Stripe; what prevents
+// a double effect are the guarded transitions.
 export const WEBHOOK_EVENT_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 // Lazy hold expiry (reapExpiredHolds) processes at most this many expired
@@ -50,22 +46,6 @@ export const HOLD_EXPIRY_PROVIDER_BUDGET_MS = 2_000;
 export const HOLD_EXPIRY_BUDGET_WINDOW_MS = 10_000;
 export const HOLD_EXPIRY_MIN_CALL_MS = 250;
 
-// Upper bound for reading a payment's business profile during hold expiry,
-// to learn whether a FAILED payment is final (lib/hyperswitch.ts
-// failedPaymentFinality). The answer is cached per profile, so this is paid
-// at most once every few minutes; a timeout means "unknown", and the order
-// is retained and flagged rather than released.
-export const FAILED_FINALITY_EXPIRY_TIMEOUT_MS = 1_000;
-
-// TTL for the per-order "a provider payment was attempted" marker, set just
-// before the payment is created and cleared once its id is attached. It is
-// DIAGNOSTIC ONLY: when an expired hold has no attached payment id, expiry
-// records whether the marker was present in the reconciliation reason. Its
-// absence is never treated as proof that no payment exists (such an order
-// is always retained). Comfortably longer than the hold window plus any
-// lazy-reap lag.
-export const PAYMENT_ATTEMPT_TTL_SECONDS = 24 * 60 * 60;
-
 // Guest ownership (Phase 1B.4). A guest session is a server-issued random
 // credential in an HttpOnly cookie; the server keeps only its SHA-256 hash,
 // as a session record that expires after this long and as the owner of
@@ -80,15 +60,3 @@ export const GUEST_SESSION_TTL_SECONDS = 90 * 24 * 60 * 60;
 // returns (newest first). Far above normal use; it only bounds the work one
 // listing request can trigger.
 export const GUEST_ORDER_LIST_LIMIT = 50;
-
-// Payment-creation lease (Phase 1B.5). While one request is creating or
-// resolving an order's provider payment, concurrent requests for the same
-// booking attempt answer "processing" instead of issuing redundant provider
-// calls. Longer than the provider request timeout (10 s) so a live worker
-// normally finishes before another may claim. The lease is only an
-// optimisation against redundant calls: its lapse does NOT show that an
-// earlier request stopped. A request that claims after it lapses reuses the
-// SAME provider payment_id, relying on the provider's documented creation
-// idempotency for merchant-provided ids; no creation outcome releases seats.
-// Overridable via BOOKING_PAYMENT_LEASE_MS (read per call) for tests.
-export const BOOKING_PAYMENT_LEASE_MS = 15_000;

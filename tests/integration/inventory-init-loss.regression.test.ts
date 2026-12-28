@@ -5,17 +5,14 @@ import {
   reserveAndCreateOrder,
   transitionOrder,
 } from "@/lib/store";
+import { openPaymentOrder } from "@/lib/payment-orders";
 import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 verification, concern 2: first initialization
-// vs a lost inventory counter. An absent counter alone cannot tell a
-// genuinely new tier from one whose counter was lost, so a persistent
-// per-tier init record (inventory_init:<event>:<tier>) is the evidence
-// that distinguishes them. A new tier seeds both; a lost counter (init
-// record present, counter gone) is refused by every path — no reset to
-// full, no counter fabricated from incomplete accounting.
+// A missing seat counter means either a new tier or lost data. The init record
+// next to it, and the orders Postgres knows, tell the two apart. Lost data is
+// refused everywhere and never starts again at "full".
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";
@@ -64,5 +61,13 @@ describe("inventory initialization vs lost counter", () => {
     expect(await transitionOrder(order.id, "pending", "failed", true)).toBe("error");
     expect(await r.exists(INV_KEY)).toBe(0);
     expect((await r.get<Order>(`order:${order.id}`))!.status).toBe("pending"); // unchanged
+  });
+
+  it("refuses a reservation when Redis is empty but Postgres knows an order for the tier", async () => {
+    const r = makeTestRedis();
+    await openPaymentOrder(makeOrder());
+
+    expect(await reserveAndCreateOrder(makeOrder(), CAPACITY)).toBe("lost");
+    expect(await r.keys("*")).toEqual([]);
   });
 });

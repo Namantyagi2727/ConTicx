@@ -4,12 +4,9 @@ import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 verification, concern 3: pre-write validation.
-// A Lua script does NOT roll back writes that ran before a later error,
-// so every key a script writes (inventory counter, order, hold index) is
-// type/content-checked up front. These tests corrupt a key that would
-// only be touched late in the mutation sequence and assert the operation
-// is rejected with NO partial write.
+// A Redis script does not undo what it wrote before an error, so each one
+// checks every key it will write first. These tests break a key that is only
+// written late, and expect no write at all.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";

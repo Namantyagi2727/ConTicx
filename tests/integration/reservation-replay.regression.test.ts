@@ -4,13 +4,8 @@ import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 verification, concern 1: replay of the SAME
-// internal reservation (same order id). The reserve script now guards
-// against overwriting an existing order: a matching resubmission is an
-// idempotent EXISTS, a different booking under the same id is a CONFLICT,
-// and neither decrements inventory again or recreates a resolved hold.
-// (This is internal-operation replay safety, NOT client checkout
-// idempotency — a fresh HTTP checkout still mints a new order id.)
+// The same order id reserved again: the same booking is "exists", a different
+// one is "conflict". Neither takes seats again or brings back an ended hold.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";

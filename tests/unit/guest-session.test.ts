@@ -8,7 +8,7 @@ import {
   serializeGuestCookie,
 } from "@/lib/guest-session";
 
-// Pure helpers behind Phase 1B.4 guest ownership: trusted-origin parsing,
+// Pure helpers behind guest ownership: trusted-origin parsing,
 // cookie attributes in an HTTPS deployment, credential parsing, and the
 // ownership comparison. No network, no Redis.
 
