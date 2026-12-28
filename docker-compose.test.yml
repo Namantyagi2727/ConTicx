@@ -1,9 +1,10 @@
 # Local test services only. Nothing here is used at runtime or in
-# production: a throwaway Redis and the serverless-redis-http adapter
-# that puts an Upstash-compatible REST API in front of it, so the real
-# @upstash/redis client can run unchanged against a local database.
+# production: a throwaway Postgres, a throwaway Redis, and the
+# serverless-redis-http adapter that puts an Upstash-compatible REST API in
+# front of it, so the real @upstash/redis client can run unchanged against a
+# local database.
 #
-# Both images are pinned by digest. Ports bind to 127.0.0.1 only. There
+# All images are pinned by digest. Ports bind to 127.0.0.1 only. There
 # are no volumes, so stopping the stack discards all data.
 #
 #   Start:  docker compose -f docker-compose.test.yml up -d
@@ -12,6 +13,25 @@
 # See docs/testing.md.
 
 services:
+  postgres:
+    # postgres:16-alpine
+    image: postgres@sha256:20edbde7749f822887a1a022ad526fde0a47d6b2be9a8364433605cf65099416
+    environment:
+      POSTGRES_USER: conticx_owner
+      POSTGRES_PASSWORD: conticx_test_owner
+      POSTGRES_DB: conticx_test
+    # Throwaway data in memory: fast, and gone when the container stops.
+    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off"]
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:38077:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "conticx_owner", "-d", "conticx_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
   redis:
     # redis:7.4.11-bookworm
     image: redis@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b
