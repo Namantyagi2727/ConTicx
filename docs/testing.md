@@ -86,10 +86,10 @@ build.
 
 ## What the tests cover
 
-411 tests in 35 files (110 unit, 301 integration). They check raw Redis and
+686 tests in 40 files (140 unit, 546 integration). They check raw Redis and
 Postgres data and the requests the stand-in received, not only HTTP answers.
 
-`npm run test:stripe` is separate: 8 checks of what the app relies on, against
+`npm run test:stripe` is separate: 10 checks of what the app relies on, against
 Stripe's real test mode. It needs `STRIPE_SECRET_KEY` (a test key, from the
 shell or `.env.local`) and is never part of `npm test`.
 
@@ -106,6 +106,28 @@ shell or `.env.local`) and is never part of `npm test`.
 - **Modes and limits:** browse-only refusals, test keys only, usage limits.
 - **Also:** checkout under React Strict Mode (jsdom), show dates, venue time,
   the calendar file, and logs without secrets.
+
+## Ledger, refunds and random crashes
+
+All four are in [`tests/integration/`](../tests/integration).
+
+| File | What it covers |
+| --- | --- |
+| `ledger-database.test.ts` | What the database refuses by itself, with the app's login and the owner's. One Stripe number, one entry. Refund counts and limits. Corrections |
+| `refunds.test.ts` | Returns through the real routes: rounding, repeats and requests at the same moment, refusals, unsure answers, the 20-hour limit, late failures, dashboard refunds, messages in any order, money for a closed order |
+| `order-statement.test.ts` | An order's numbers, and each problem name made to happen |
+| `random-crashes.test.ts` | Seeded random rounds: guests want the same ten seats while Stripe fails and two servers break between steps. Redis, Postgres and the stand-in are compared along the way and at the end |
+
+A failed random run prints the settings that repeat it (`CHAOS_SEED`,
+`CHAOS_ROUND`). `CHAOS_ROUNDS` sets the number of rounds. A failure that needs
+a race may take a few repeats.
+
+What they do not prove:
+
+- Refunds, their timing and their failures are the stand-in's, not Stripe's.
+- The random rounds only try the faults and orders they happen to pick.
+- Their recovery step calls `finishOpenRefunds` and delivers some messages
+  again. In the app nothing calls the first on a schedule.
 
 ## What they do not show
 
