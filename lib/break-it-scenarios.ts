@@ -75,7 +75,8 @@ export function isPracticeEvent(eventId: string): boolean {
 export type AccountCode = "stripe_balance" | "stripe_fees" | "sales" | "refunds" | "owed_to_buyers";
 
 export interface EntryView {
-  id: number;
+  id: number; // the database's own number, only to match newEntryIds
+  number: number; // 1, 2, 3 within this run: show this one
   kind: "sale" | "unmatched_payment" | "refund" | "refund_failed" | "correction";
   stripeId: string; // txn_...
   stripeTime: string; // ISO 8601, Stripe's own

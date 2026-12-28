@@ -312,10 +312,14 @@ class Run {
       entriesOfOrder(this.order.id),
       readOrderStatement(this.order.id),
     ]);
-    this.view.entries = entries;
+    // Numbered in the order this run first saw them. The database's numbers
+    // have gaps, because every order shares them.
+    const known = this.view.entries;
+    const fresh = entries.filter((e) => !known.some((k) => k.id === e.id));
+    this.view.entries = [...known, ...fresh.map((e, i) => ({ ...e, number: known.length + i + 1 }))];
     this.view.statement = statement;
-    this.view.accounts = accountsOf(entries);
-    this.view.totalCents = sumOf(entries.flatMap((e) => e.lines));
+    this.view.accounts = accountsOf(this.view.entries);
+    this.view.totalCents = sumOf(this.view.entries.flatMap((e) => e.lines));
   }
 
   private async situation(): Promise<StepView["after"]> {

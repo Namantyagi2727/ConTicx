@@ -84,6 +84,7 @@ const delivered: StepView = {
 };
 const sale: EntryView = {
   id: 41,
+  number: 1,
   kind: "sale",
   stripeId: "txn_unit_1",
   stripeTime: "2026-12-28T10:00:01Z",
@@ -292,7 +293,7 @@ describe("break-it page: a run", () => {
 
     const after = step("The message arrives").textContent;
     expect(after).toContain("Accepted, nothing left to do");
-    expect(after).toContain("Sale #41 (Stripe balance +$95.83, Stripe fees +$3.17, Sales −$99.00)");
+    expect(after).toContain("Sale #1 (Stripe balance +$95.83, Stripe fees +$3.17, Sales −$99.00)");
     expect(after).toContain("Order: Paid");
     expect(after).toContain("Valid tickets: 2");
     expect(after).toContain("Seats left: 7 of 10");

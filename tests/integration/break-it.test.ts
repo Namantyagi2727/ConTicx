@@ -343,6 +343,7 @@ describe("each scenario", () => {
       stripe_balance: (refunded ? 0 : price) - fee, stripe_fees: fee, sales: -price, refunds: refunded ? price : 0, owed_to_buyers: 0,
     };
     const order = Object.keys(accounts);
+    expect(run.entries.map((e) => e.number)).toEqual(run.entries.map((_, i) => i + 1));
     expect(run.accounts).toEqual(order.map((account) => ({ account, cents: accounts[account as keyof typeof accounts] })));
     expect(run.steps.at(-1)!.after.accounts).toEqual(run.accounts);
     expect(run.steps.every((s) => s.after.accounts.map((a) => a.account).join() === order.join())).toBe(true);

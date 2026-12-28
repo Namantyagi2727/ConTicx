@@ -172,7 +172,7 @@ export async function bookedMovements(
 }
 
 // The entries of one order as they were written, for showing them.
-export async function entriesOfOrder(orderId: string): Promise<EntryView[]> {
+export async function entriesOfOrder(orderId: string): Promise<Omit<EntryView, "number">[]> {
   const rows = await db()`
     select e.id::text as id, e.kind, e.stripe_txn_id,
            to_char(e.stripe_created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as stripe_time,

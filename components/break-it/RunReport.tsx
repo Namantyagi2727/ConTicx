@@ -42,7 +42,7 @@ function Step({ step, entries, seats }: { step: StepView; entries: EntryView[]; 
               : step.newEntryIds
                   .map((id) => {
                     const entry = entries.find((e) => e.id === id);
-                    return entry ? `${ENTRY_KIND[entry.kind]} #${id} (${lineList(entry.lines)})` : `#${id}`;
+                    return entry ? `${ENTRY_KIND[entry.kind]} #${entry.number} (${lineList(entry.lines)})` : "an entry";
                   })
                   .join("; ")}
           </dd>
@@ -103,7 +103,7 @@ function EntryTable({ run }: { run: RunView }) {
             <tr key={entry.id}>
               <th scope="row" className="border-t border-ink-line px-3 py-2 text-left font-normal">
                 <span className="font-bold">
-                  {ENTRY_KIND[entry.kind]} #{entry.id}
+                  {ENTRY_KIND[entry.kind]} #{entry.number}
                 </span>
                 <span className="block text-xs text-text-muted">{entry.stripeId}</span>
                 <time dateTime={entry.stripeTime} className="block text-xs text-text-muted">
