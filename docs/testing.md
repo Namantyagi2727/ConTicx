@@ -86,8 +86,12 @@ build.
 
 ## What the tests cover
 
-411 tests in 35 files (110 unit, 301 integration). They check raw Redis and Postgres data and the requests the
-stand-in received, not only HTTP answers.
+411 tests in 35 files (110 unit, 301 integration). They check raw Redis and
+Postgres data and the requests the stand-in received, not only HTTP answers.
+
+`npm run test:stripe` is separate: 8 checks of what the app relies on, against
+Stripe's real test mode. It needs `STRIPE_SECRET_KEY` (a test key, from the
+shell or `.env.local`) and is never part of `npm test`.
 
 - **Seats:** no overselling under concurrent bookings, one release per order,
   no partial writes on bad input, and no reset when a counter is lost.

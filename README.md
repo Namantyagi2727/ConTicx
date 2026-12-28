@@ -27,9 +27,9 @@ A recording script is in [`docs/walkthrough.md`](docs/walkthrough.md).
 
 ## Screenshots
 
-| Event page (full mode) | Ticket |
-| --- | --- |
-| ![Event page](docs/screenshots/event-desktop.jpg) | ![Ticket](docs/screenshots/ticket-desktop.jpg) |
+| Event page (full mode) | Checkout (stub form) | Ticket |
+| --- | --- | --- |
+| ![Event page](docs/screenshots/event-desktop.jpg) | ![Checkout](docs/screenshots/checkout-desktop.jpg) | ![Ticket](docs/screenshots/ticket-desktop.jpg) |
 
 | Browse-only home | Browse-only event (mobile) | Ticket (mobile) | My Tickets (mobile) |
 | --- | --- | --- | --- |
@@ -205,11 +205,12 @@ npm run typecheck          # next typegen && tsc --noEmit
 npm run test:unit          # no Docker needed
 npm test                   # unit + integration (Docker services required)
 npm run build
+npm run test:stripe        # 8 checks against Stripe's real test mode, needs a test key
 ```
 
-411 tests in 35 files (110 unit, 301 integration). Integration tests call the real route handlers against a
-local Redis and Postgres and a stand-in for Stripe, and check stored data and
-the requests made, not only HTTP responses. A guard on `fetch` blocks any
+411 tests in 35 files (110 unit, 301 integration). Integration tests call the
+real route handlers against a local Redis and Postgres and a stand-in for
+Stripe, and check stored data and the requests made, not only HTTP responses. A guard on `fetch` blocks any
 non-local address. Details, including what the tests do not prove, are in
 [`docs/testing.md`](docs/testing.md).
 
