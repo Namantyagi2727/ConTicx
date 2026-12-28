@@ -133,7 +133,7 @@ function ConfirmationContent({ orderId }: { orderId: string }) {
   const { order, polling } = lookup;
 
   if (order.status === "succeeded" || order.status === "refunded") {
-    return <Ticket order={order} />;
+    return <Ticket key={order.id} order={order} />;
   }
 
   if (order.status === "pending") {

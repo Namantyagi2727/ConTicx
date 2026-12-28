@@ -28,6 +28,20 @@ const STATUS_LABEL: Record<OrderView["status"], string> = {
   expired: "HOLD EXPIRED",
 };
 
+function statusLabel(order: OrderView): string {
+  if (order.status !== "succeeded") return STATUS_LABEL[order.status];
+  // Tickets on their way back aren't usable.
+  const refunding = order.ticketsRefunding ?? 0;
+  const valid = Math.max(0, order.quantity - order.ticketsReturned - refunding);
+  return [
+    `${valid} ${STATUS_LABEL.succeeded}`,
+    refunding > 0 && `${refunding} BEING RETURNED`,
+    order.ticketsReturned > 0 && `${order.ticketsReturned} RETURNED`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export default function MyTicketsPage() {
   const [state, setState] = useState<State>({ kind: "loading" });
 
@@ -140,7 +154,7 @@ export default function MyTicketsPage() {
                           order.status === "succeeded" ? "text-acid" : "text-text-faint"
                         }`}
                       >
-                        {STATUS_LABEL[order.status]}
+                        {statusLabel(order)}
                       </p>
                     </div>
                     <Icon
