@@ -1,25 +1,47 @@
-// Independent reference signer for webhook tests. This is deliberately NOT
-// the route's verification function (lib/webhook-security.ts) — a test must
-// not prove the verifier against itself. It computes the Hyperswitch
-// outgoing-webhook signature directly with node:crypto: HMAC-SHA512 over the
-// EXACT raw body bytes, hex-encoded. Tests sign a body string once and send
-// those same bytes, so the route's recomputation must match.
+// An independent signer for webhook tests. Deliberately not Stripe's own
+// helper: the check under test is Stripe's, and it should not be tested
+// against itself. Scheme, as documented: HMAC-SHA256 over "<timestamp>.<body>",
+// sent as "t=<timestamp>,v1=<hex>".
 
-import { createHmac } from "node:crypto";
-import { WEBHOOK_SIGNATURE_HEADER } from "@/lib/webhook-security";
+import { createHmac, randomUUID } from "node:crypto";
+import { TEST_STRIPE_WEBHOOK_SECRET } from "../setup/constants";
 
-export function signWebhookBody(rawBody: string, secret: string): string {
-  return createHmac("sha512", secret).update(rawBody, "utf8").digest("hex");
+export function signWebhookBody(
+  rawBody: string,
+  secret: string = TEST_STRIPE_WEBHOOK_SECRET,
+  timestamp: number = Math.floor(Date.now() / 1000)
+): string {
+  const digest = createHmac("sha256", secret).update(`${timestamp}.${rawBody}`, "utf8").digest("hex");
+  return `t=${timestamp},v1=${digest}`;
 }
 
-// Builds a webhook Request over an EXACT body string. Pass `signature` to
-// set the X-Webhook-Signature-512 header; omit (undefined) to send none.
+// Omit `signature` to send no signature header at all.
 export function makeWebhookRequest(rawBody: string, signature?: string): Request {
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (signature !== undefined) headers[WEBHOOK_SIGNATURE_HEADER] = signature;
-  return new Request("http://localhost/api/webhooks/hyperswitch", {
-    method: "POST",
-    headers,
-    body: rawBody,
+  if (signature !== undefined) headers["stripe-signature"] = signature;
+  return new Request("http://localhost/api/webhooks/stripe", { method: "POST", headers, body: rawBody });
+}
+
+// An event as Stripe sends it. The status inside is whatever the test says:
+// the app must not believe it.
+export function eventBody(options: {
+  type?: string;
+  paymentId: string;
+  id?: string;
+  status?: string;
+  livemode?: boolean;
+}): string {
+  return JSON.stringify({
+    id: options.id ?? `evt_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    object: "event",
+    type: options.type ?? "payment_intent.succeeded",
+    livemode: options.livemode ?? false,
+    created: Math.floor(Date.now() / 1000),
+    data: { object: { id: options.paymentId, object: "payment_intent", status: options.status ?? "succeeded" } },
   });
+}
+
+export function signedEvent(options: Parameters<typeof eventBody>[0]): Request {
+  const body = eventBody(options);
+  return makeWebhookRequest(body, signWebhookBody(body));
 }

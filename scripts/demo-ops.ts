@@ -1,23 +1,23 @@
-// Operator report for the public sandbox demo's Redis namespace.
+// Operator report for one deployment's Redis namespace.
 //
 // Read-only by default: lists pending holds, orders flagged for
 // reconciliation (with their current status and reason), order counts by
 // status, remaining inventory per tier, and the usage-limit counters. It never
 // resets, deletes, or edits data.
 //
-// --recheck re-runs the app's own provider reconciliation for flagged orders
-// that have an attached payment. It is the same evidence-based policy the
-// webhook and status paths use — a seat is released only on an authoritative
-// cancelled / expired / final-failed status, never on a timeout — and it is
-// refused unless the provider settings are a Hyperswitch sandbox.
+// --recheck re-runs the app's own reconciliation with Stripe for flagged
+// orders that are still pending and have a payment. It is the same rule the
+// webhook and status paths use: a seat is released only when Stripe says the
+// payment is canceled, never on a timeout. It is refused unless both Stripe
+// keys are test keys.
 //
 // Usage (from the project root), with the deployment's settings in the
 // environment — this script does NOT read .env.local, so it cannot silently
 // point at a different database:
 //   CONTICX_REDIS_PREFIX=<namespace> UPSTASH_REDIS_REST_URL=... \
 //   UPSTASH_REDIS_REST_TOKEN=... npx tsx scripts/demo-ops.ts [--recheck]
-// --recheck additionally needs HYPERSWITCH_BASE_URL, HYPERSWITCH_API_KEY and
-// NEXT_PUBLIC_HYPERSWITCH_PUBLISHABLE_KEY. See docs/operations.md.
+// --recheck also needs STRIPE_SECRET_KEY, NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
+// and DATABASE_URL. See docs/operations.md.
 
 import { Redis } from "@upstash/redis";
 import { events } from "../lib/events";
@@ -107,15 +107,21 @@ async function main() {
   }
 
   if (!recheck) return;
-  const { sandboxPaymentsConfigured } = await import("../lib/app-mode");
-  if (!sandboxPaymentsConfigured()) fail("\n--recheck refused: provider settings are not a Hyperswitch sandbox.");
+  const { testPaymentsConfigured } = await import("../lib/app-mode");
+  if (!testPaymentsConfigured()) fail("\n--recheck refused: the Stripe settings are not test keys.");
+  if (!process.env.DATABASE_URL) fail("\n--recheck refused: set DATABASE_URL.");
   const { reconcilePaymentById, reconcileResultReason } = await import("../lib/store");
-  console.log("\nRe-checking flagged orders with the provider:");
-  for (const id of flagged) {
-    const o = orders.find((x) => x.id === id);
-    if (!o?.paymentId || o.status !== "pending") continue;
-    const result = await reconcilePaymentById(o.paymentId);
-    console.log(`  ${short(id)}  ${result.result} (${reconcileResultReason(result)})`);
+  const { closeDb } = await import("../lib/db");
+  console.log("\nRe-checking flagged orders with Stripe:");
+  try {
+    for (const id of flagged) {
+      const o = orders.find((x) => x.id === id);
+      if (!o?.paymentId || o.status !== "pending") continue;
+      const result = await reconcilePaymentById(o.paymentId);
+      console.log(`  ${short(id)}  ${result.result} (${reconcileResultReason(result)})`);
+    }
+  } finally {
+    await closeDb();
   }
 }
 

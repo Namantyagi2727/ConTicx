@@ -4,12 +4,9 @@ import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 atomic transitions + release (requirement B).
-// Order status changes are a single guarded compare-and-set script that
-// updates status, drops the hold, and applies the inventory effect
-// together. Competing transitions cannot each apply a conflicting
-// inventory effect; a repeated transition applies its effect once; and
-// invalid state or wrong key types are rejected before any write.
+// A status change, dropping the hold and freeing the seats are one script.
+// Two changes at once can't both apply, a repeat applies once, and a wrong
+// state or key type is refused before any write.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";

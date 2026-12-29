@@ -10,12 +10,9 @@ import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis, rawEquals, setRawString } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 verification: Redis integer-representation and
-// arithmetic validation. tonumber() accepting a value is NOT enough —
-// DECRBY/INCRBY need a canonical integer string. Counters are written as
-// RAW bytes (setRawString) so the SDK cannot normalize the fixture, and
-// unchanged-key assertions compare raw bytes (rawEquals) for the same
-// reason. Every rejected operation must leave all affected keys untouched.
+// Redis counts only with plain whole numbers, while Lua also reads "1.5" or
+// "1e2". Odd counters are written and compared as raw bytes, so the client
+// can't tidy them up on the way. A refused operation leaves every key alone.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";
@@ -86,13 +83,8 @@ describe("inventory counter representation", () => {
   });
 });
 
-// Carry-forward correction: the canonical-integer guard used `^%d+$`,
-// which matched leading-zero forms like "00"/"01". Redis integer ops
-// (DECRBY/INCRBY) reject leading zeros, so such a counter would have
-// slipped past the guard and then errored mid-script — on the release
-// path, AFTER the status write and hold removal (a partial write). The
-// tightened guard accepts exactly "0" or 1-9 then digits, and rejects
-// "00"/"01" before any write. Controls prove "0" and nonzero still pass.
+// Redis also refuses leading zeros. Without a check up front the release would
+// fail after the status was already written.
 describe("leading-zero counters (not canonical for Redis integer ops)", () => {
   for (const bad of ["00", "01"]) {
     it(`reserve rejects a counter of ${JSON.stringify(bad)} with no write`, async () => {
@@ -125,8 +117,6 @@ describe("leading-zero counters (not canonical for Redis integer ops)", () => {
 
       expect(await transitionOrder(order.id, "succeeded", "refunded", true)).toBe("error");
 
-      // The release path writes status + ZREM BEFORE INCRBY, so the old
-      // guard would have stranded a partial write here. Both must be intact.
       expect((await r.get<Order>(`order:${order.id}`))!.status).toBe("succeeded");
       expect(await rawEquals(r, INV_KEY, bad)).toBe(true);
     });

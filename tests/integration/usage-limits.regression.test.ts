@@ -3,17 +3,15 @@ import { randomUUID } from "node:crypto";
 import { POST as createOrderRoute } from "@/app/api/orders/route";
 import { GET as orderStatusRoute } from "@/app/api/orders/[id]/status/route";
 import { POST as guestSessionRoute } from "@/app/api/guest-session/route";
-import { POST as webhookRoute } from "@/app/api/webhooks/hyperswitch/route";
+import { POST as webhookRoute } from "@/app/api/webhooks/stripe/route";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
-import { TEST_HYPERSWITCH_WEBHOOK_SECRET } from "../setup/constants";
 import { makeTestRedis } from "../helpers/redis";
 import { cookieFromSetCookie, guestRequest, orderRequest } from "../helpers/guest";
-import { makeWebhookRequest, signWebhookBody } from "../helpers/webhook";
+import { signedEvent } from "../helpers/webhook";
 
-// REGRESSION — public sandbox demo: the usage limits that bound repeated
-// public booking and status traffic without breaking idempotent retries or
-// provider webhooks.
+// The demo's usage limits: they bound new sessions, new bookings and status
+// checks, and never a retry of a booking or a message from Stripe.
 
 const r = makeTestRedis();
 
@@ -34,7 +32,7 @@ function book(cookie: string, address: string, attemptId = randomUUID()) {
   );
 }
 
-describe("[regression] public demo usage limits", () => {
+describe("public demo usage limits", () => {
   beforeEach(() => {
     delete process.env.CONTICX_RATE_LIMITS;
   });
@@ -100,7 +98,7 @@ describe("[regression] public demo usage limits", () => {
       orderStatusRoute(guestRequest(`/api/orders/${orderId}/status`, { cookie: guest }), {
         params: Promise.resolve({ id: orderId }),
       });
-    const reads = () => getFake().calls.filter((c) => c.method === "GET" && c.path.startsWith("/payments/")).length;
+    const reads = () => getFake().calls.filter((c) => c.method === "GET" && c.path.startsWith("/v1/payment_intents/")).length;
     const before = reads();
     for (let i = 0; i < 40; i++) expect((await poll()).status).toBe(200);
     const limited = await poll();
@@ -108,13 +106,8 @@ describe("[regression] public demo usage limits", () => {
     const providerReads = reads() - before;
 
     const order = (await r.get<Order>(`order:${orderId}`))!;
-    getFake().getPayment(order.paymentId!)!.status = "succeeded";
-    const body = JSON.stringify({
-      event_id: `evt_${randomUUID()}`,
-      event_type: "payment_succeeded",
-      content: { object: { payment_id: order.paymentId } },
-    });
-    const hook = await webhookRoute(makeWebhookRequest(body, signWebhookBody(body, TEST_HYPERSWITCH_WEBHOOK_SECRET)));
+    getFake().pay(order.paymentId!);
+    const hook = await webhookRoute(signedEvent({ paymentId: order.paymentId! }));
     expect(hook.status).toBe(200);
     expect((await r.get<Order>(`order:${orderId}`))!.status).toBe("succeeded");
     expect(providerReads).toBe(40); // the refused poll did not reach the provider

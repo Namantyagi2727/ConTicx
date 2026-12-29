@@ -9,10 +9,10 @@ import { getEvent } from "@/lib/events";
 import { BROWSE_ONLY_NOTE, SAME_BROWSER_NOTE } from "@/lib/guest-client";
 import type { OrderView } from "@/lib/types";
 
-// Where checkout — and every provider redirect (3DS, wallets) — returns. The
+// Where checkout — and any redirect Stripe needed along the way — returns. The
 // page knows only our order id, from the path. Its status comes from
 // GET /api/orders/[id]/status, which answers only to the browser that owns
-// the order and refreshes a pending payment from the provider server-side.
+// the order and refreshes a pending payment from Stripe server-side.
 // There is no fallback to payment metadata: an order this browser cannot
 // access is shown as unavailable, never reconstructed.
 
@@ -139,9 +139,20 @@ function ConfirmationContent({ orderId }: { orderId: string }) {
   if (order.status === "pending") {
     return (
       <StatusLine showSpinner={polling}>
-        Still confirming your payment — this usually only takes a few
-        seconds. If it takes longer, check My Tickets in this browser
-        shortly.
+        {polling ? (
+          <>
+            Still confirming your payment — this usually only takes a few
+            seconds. If it takes longer, check My Tickets in this browser
+            shortly.
+          </>
+        ) : (
+          <>
+            We haven&apos;t seen a finished payment for this order yet. If your
+            card was declined, or you haven&apos;t paid, go back to the checkout
+            page: your seats stay held there until the hold runs out. If you
+            did pay, your ticket will show up here.
+          </>
+        )}
         {!polling && (
           <button
             type="button"
@@ -161,7 +172,9 @@ function ConfirmationContent({ orderId }: { orderId: string }) {
   // failed | expired
   const event = getEvent(order.eventId);
   return (
-    <StatusLine title="That payment didn't go through">
+    <StatusLine
+      title={order.status === "expired" ? "Your hold ran out before payment" : "That payment didn't go through"}
+    >
       Nothing was charged, and these seats are no longer held for you.
       {event && (
         <Link

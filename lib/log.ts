@@ -165,8 +165,9 @@ export class RequestLog {
   }
 }
 
-// Runs a route handler with a request log. Exceptions are logged (class only)
-// and rethrown unchanged, so the framework's behaviour is not altered.
+// Runs a route handler with a request log. An exception is logged by class and
+// answered with a plain 503. It is not rethrown: the framework would print its
+// message, and a Redis error's message holds the command, owner hash included.
 export async function runLogged(
   op: string,
   request: Request,
@@ -178,7 +179,11 @@ export async function runLogged(
     response = await handler(log);
   } catch (err) {
     log.failed(err);
-    throw err;
+    response = Response.json(
+      { code: "error", error: "Something went wrong. Please try again." },
+      { status: 503, headers: { "Cache-Control": "no-store", "X-Request-Id": log.requestId } }
+    );
+    return response;
   }
   return log.finish(response);
 }

@@ -1,43 +1,47 @@
-// Shared recorder for the payment-widget stubs (test-only; used by the
-// checkout browser harness, never by the application build). Everything the
-// checkout page hands the widget is recorded on window.__HYPER_STUB__ so a
-// browser check can read the integration contract back, and each event is
-// also logged to the console with a "[hyper-stub]" prefix.
+// Shared recorder for the Stripe stubs (test-only; used by the checkout
+// browser harness and the checkout tests, never by the application build).
+// Everything the checkout page hands to Stripe is recorded on
+// window.__STRIPE_STUB__ so a check can read it back, and each event is also
+// logged to the console with a "[stripe-stub]" prefix.
 
-export type StubMode = "success" | "decline" | "redirect";
+export type StubMode = "success" | "decline" | "incomplete" | "redirect" | "hang" | "blocked";
+
+const OTHER_MODES: StubMode[] = ["decline", "incomplete", "redirect", "hang", "blocked"];
 
 export interface StubRecord {
-  loadHyper?: { publishableKeyPrefix: string; env: unknown };
-  elements?: { clientSecret: unknown; hasAppearance: boolean; hyperIsPromise: boolean };
-  unifiedCheckout?: { id: unknown; walletReturnUrl: unknown };
-  confirmPayment?: { returnUrl: unknown; redirect: unknown; receivedWidgets: boolean };
+  loadStripe?: { publishableKeyPrefix: string };
+  elements?: { clientSecret: unknown; hasAppearance: boolean; stripeIsPromise: boolean };
+  paymentElement?: { id: unknown; wallets: unknown };
+  confirmPayment?: { returnUrl: unknown; redirect: unknown; receivedElements: boolean };
   events: string[];
 }
 
 declare global {
   interface Window {
-    __HYPER_STUB__?: StubRecord;
+    __STRIPE_STUB__?: StubRecord;
   }
 }
 
 export function stubRecord(): StubRecord {
   if (typeof window === "undefined") return { events: [] };
-  window.__HYPER_STUB__ ??= { events: [] };
-  return window.__HYPER_STUB__;
+  window.__STRIPE_STUB__ ??= { events: [] };
+  return window.__STRIPE_STUB__;
 }
 
 export function stubEvent(name: string, detail?: unknown): void {
   const record = stubRecord();
   record.events.push(name);
-  console.info(`[hyper-stub] ${name}`, detail ?? "");
+  console.info(`[stripe-stub] ${name}`, detail ?? "");
 }
 
-// The behaviour confirmPayment simulates, chosen per browser via
-// localStorage.hyperStubMode (default "success").
+// The behaviour the stub simulates, chosen per browser via
+// localStorage.stripeStubMode (default "success"): "blocked" fails the load of
+// Stripe.js, the others are outcomes of confirmPayment. It is read on every
+// call, so a declined buyer can be switched to success for the retry.
 export function stubMode(): StubMode {
   try {
-    const mode = window.localStorage.getItem("hyperStubMode");
-    if (mode === "decline" || mode === "redirect") return mode;
+    const mode = window.localStorage.getItem("stripeStubMode") as StubMode | null;
+    if (mode && OTHER_MODES.includes(mode)) return mode;
   } catch {
     // storage unavailable: fall through to the default
   }

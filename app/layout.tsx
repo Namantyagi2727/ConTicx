@@ -30,7 +30,7 @@ const spaceMono = Space_Mono({
 
 export const metadata: Metadata = {
   title: "ConTicx",
-  description: "Book tickets to three fictional Brooklyn shows — a Hyperswitch sandbox demo, no real payments.",
+  description: "Book tickets to three fictional Brooklyn shows — a Stripe test-mode demo, no real payments.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

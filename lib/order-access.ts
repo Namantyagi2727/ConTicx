@@ -59,6 +59,7 @@ export function toOrderView(order: Order): OrderView {
   return {
     id: order.id,
     eventId: order.eventId,
+    eventDate: order.eventDate,
     tierName: order.tierName,
     quantity: order.quantity,
     unitPriceCents: order.unitPriceCents,

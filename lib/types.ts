@@ -42,6 +42,7 @@ export interface Order {
   amountCents: number; // total charged: (unitPriceCents × quantity) + feeCents
   currency: string;
   status: OrderStatus;
+  // Copy of the Stripe payment id saved in Postgres (lib/payment-orders.ts).
   paymentId?: string;
   holdExpiresAt: number; // epoch ms
   createdAt: number; // epoch ms
@@ -52,18 +53,17 @@ export interface Order {
   // The booking attempt this order was created for (Phase 1B.5): a
   // client-generated UUID, scoped to the owner, never an access credential.
   attemptId?: string;
-  // The provider payment_id this order's payment is (or will be) created
-  // under, chosen by us and stored at reservation — BEFORE any provider call
-  // — so every creation retry uses the same identity. paymentId is set only
-  // once the provider has confirmed a payment under this id.
-  paymentRequestId?: string;
+  // The show date this order was sold for (ISO 8601). The catalogue's dates
+  // move with today, a bought ticket's date never does.
+  eventDate: string;
 }
 
 // The only order fields a guest-facing response carries. Deliberately
-// excludes ownerHash and the provider paymentId.
+// excludes ownerHash and the Stripe payment id.
 export interface OrderView {
   id: string;
   eventId: string;
+  eventDate: string;
   tierName: TierName;
   quantity: number;
   unitPriceCents: number;

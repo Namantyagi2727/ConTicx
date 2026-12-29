@@ -4,11 +4,9 @@ import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1 safe payment attachment (requirement C).
-// Attaching the provider payment id sets ONLY that field on the current
-// stored order. It never rewrites status or re-adds a hold (so it cannot
-// resurrect a resolved order), is a no-op when the same id is re-attached,
-// and refuses to overwrite a different id.
+// Copying the payment id to the order in Redis sets only that field. It never
+// changes the status or brings back a hold, does nothing when repeated, and
+// refuses to replace another id.
 
 const CAPACITY = 10;
 
@@ -25,7 +23,7 @@ describe("safe payment-id attachment", () => {
 
     // Attach and a pending->succeeded transition hit the same order at once.
     await Promise.all([
-      attachPaymentId(orderId, "pay_race"),
+      attachPaymentId(orderId, "pi_race"),
       updateOrderStatus(orderId, "succeeded"),
     ]);
 
@@ -33,7 +31,7 @@ describe("safe payment-id attachment", () => {
     // Regardless of interleaving: terminal status wins, id is attached,
     // and the hold is gone — the attach never reset status to pending.
     expect(order.status).toBe("succeeded");
-    expect(order.paymentId).toBe("pay_race");
+    expect(order.paymentId).toBe("pi_race");
     expect(await r.zscore("pending_holds", orderId)).toBeNull();
   });
 
@@ -42,12 +40,12 @@ describe("safe payment-id attachment", () => {
     const r = makeTestRedis();
 
     await updateOrderStatus(orderId, "succeeded");
-    const result = await attachPaymentId(orderId, "pay_after");
+    const result = await attachPaymentId(orderId, "pi_after");
 
     expect(result).toBe("ok");
     const order = (await r.get<Order>(`order:${orderId}`))!;
     expect(order.status).toBe("succeeded"); // not reset to pending
-    expect(order.paymentId).toBe("pay_after");
+    expect(order.paymentId).toBe("pi_after");
     expect(await r.zscore("pending_holds", orderId)).toBeNull();
   });
 
@@ -55,12 +53,12 @@ describe("safe payment-id attachment", () => {
     const orderId = await seedPendingOrder();
     const r = makeTestRedis();
 
-    expect(await attachPaymentId(orderId, "pay_1")).toBe("ok");
-    expect(await attachPaymentId(orderId, "pay_1")).toBe("noop"); // same id again
-    expect(await attachPaymentId(orderId, "pay_2")).toBe("conflict"); // different id
+    expect(await attachPaymentId(orderId, "pi_1")).toBe("ok");
+    expect(await attachPaymentId(orderId, "pi_1")).toBe("noop"); // same id again
+    expect(await attachPaymentId(orderId, "pi_2")).toBe("conflict"); // different id
 
     // The original association is intact after the refused overwrite.
-    expect((await r.get<Order>(`order:${orderId}`))!.paymentId).toBe("pay_1");
+    expect((await r.get<Order>(`order:${orderId}`))!.paymentId).toBe("pi_1");
   });
 
   it("rejects a malformed stored order without a write", async () => {
@@ -68,7 +66,7 @@ describe("safe payment-id attachment", () => {
     // A value that is not valid JSON (and not an object) at the order key.
     await r.set("order:broken", "not json{");
 
-    const result = await attachPaymentId("broken", "pay_x");
+    const result = await attachPaymentId("broken", "pi_x");
     expect(result).toBe("error");
 
     // Left exactly as found — no partial write.
@@ -76,6 +74,6 @@ describe("safe payment-id attachment", () => {
   });
 
   it("returns not_found for an order that does not exist", async () => {
-    expect(await attachPaymentId("does-not-exist", "pay_x")).toBe("not_found");
+    expect(await attachPaymentId("does-not-exist", "pi_x")).toBe("not_found");
   });
 });

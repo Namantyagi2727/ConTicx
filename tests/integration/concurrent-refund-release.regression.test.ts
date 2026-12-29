@@ -4,20 +4,9 @@ import type { Order } from "@/lib/types";
 import { makeOrder } from "../helpers/orders";
 import { makeTestRedis } from "../helpers/redis";
 
-// REGRESSION — Phase 1B.1, converted from the INV-02 double-release
-// CHARACTERIZATION test. Audit finding INV-02: separate read/check/write
-// transitions let two concurrent refunds both release one seat.
-//
-// markOrderRefunded is now a single atomic compare-and-set transition
-// (succeeded -> refunded) that releases inventory in the same script. So
-// two concurrent refunds on the same order apply the release EXACTLY
-// once: one call performs the transition, the other sees "refunded" and
-// no-ops. Retrying after a lost response is the same no-op.
-//
-// NOTE: this is a LOCAL-inventory guarantee. Two concurrent refund
-// *requests* can still each call the provider (provider-side refund
-// idempotency is deferred to a later subphase); this test is only about
-// not releasing the seat twice locally.
+// Marking an order refunded frees its seats exactly once, however many calls
+// arrive together or are repeated. This is about our seats only, not about the
+// refund at Stripe.
 
 const EVENT_ID = "midnight-parade";
 const TIER = "VIP";
@@ -38,7 +27,7 @@ async function seedSucceededOrder(): Promise<string> {
 }
 
 describe("concurrent refunds release a seat exactly once", () => {
-  it("applies one release under a concurrent double refund (INV-02 fixed)", async () => {
+  it("applies one release under a concurrent double refund", async () => {
     const orderId = await seedSucceededOrder();
     const r = makeTestRedis();
     const before = (await r.get<number>(INV_KEY))!; // 9 after one reserve

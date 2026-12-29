@@ -12,19 +12,19 @@ import { makeTestRedis } from "../helpers/redis";
 //
 // Strict Mode runs every effect setup → cleanup → setup on the same component
 // instance. Checkout's booking effect used to POST /api/orders on each setup,
-// so one checkout visit reserved seats and created a provider payment TWICE,
+// so one checkout visit reserved seats and created a payment TWICE,
 // leaving an orphaned pending hold. This renders the actual CheckoutPage with
 // react-dom inside <StrictMode>, with:
-//   - the payment-widget packages replaced by the checkout-harness stubs
+//   - the Stripe browser packages replaced by the checkout-harness stubs
 //     (tests/browser/checkout-harness), which record what checkout passes in;
 //   - next/navigation and next/link replaced by minimal test doubles;
 //   - the page's same-origin fetch() calls routed IN-PROCESS to the real
 //     /api/guest-session and /api/orders route handlers, behaving like a
 //     browser (cookie jar, same-origin Origin header). Those handlers use the
-//     local test Redis and the fake provider exactly as in other suites.
+//     local test stores and the fake Stripe API exactly as in other suites.
 
-vi.mock("@juspay-tech/hyper-js", () => import("../browser/checkout-harness/hyper-js"));
-vi.mock("@juspay-tech/react-hyper-js", () => import("../browser/checkout-harness/react-hyper-js"));
+vi.mock("@stripe/stripe-js/pure", () => import("../browser/checkout-harness/stripe-js"));
+vi.mock("@stripe/react-stripe-js", () => import("../browser/checkout-harness/react-stripe-js"));
 
 const nav = vi.hoisted(() => ({
   params: new URLSearchParams(),
@@ -48,7 +48,7 @@ const INV_KEY = "inventory:midnight-parade:VIP";
 
 // ---------------------------------------------------------------------------
 // Browser-like fetch: relative URLs go to the real route handlers in-process;
-// absolute URLs (Upstash, the fake provider) go to the guarded real fetch.
+// absolute URLs (Upstash, the fake Stripe API) go to the guarded real fetch.
 // ---------------------------------------------------------------------------
 let realFetch: typeof fetch;
 let cookieJar = "";
@@ -64,7 +64,14 @@ function installBrowserFetch() {
   realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (!url.startsWith("/")) return realFetch(input, init);
+    if (!url.startsWith("/")) {
+      // jsdom loads its own copy of undici, which refuses the Content-Length
+      // that Stripe's client sets because fetch adds the same one again.
+      // Outside jsdom both are accepted.
+      const headers = new Headers(init?.headers);
+      headers.delete("content-length");
+      return realFetch(input, { ...init, headers });
+    }
     const method = (init?.method ?? "GET").toUpperCase();
     const path = url.split("?")[0];
     browserRequests.push(`${method} ${path}`);
@@ -86,8 +93,8 @@ function count(path: string): number {
   return browserRequests.filter((r) => r === path).length;
 }
 
-function providerCreates(): number {
-  return getFake().calls.filter((c) => c.method === "POST" && c.path === "/payments").length;
+function paymentCreates(): number {
+  return getFake().calls.filter((c) => c.method === "POST" && c.path === "/v1/payment_intents").length;
 }
 
 async function storedOrders(): Promise<Order[]> {
@@ -97,7 +104,7 @@ async function storedOrders(): Promise<Order[]> {
 
 // ---------------------------------------------------------------------------
 // Rendering. Modules are reset per test so module-level client state (the
-// shared guest-session request, the widget loader) starts fresh, the way it
+// shared guest-session request, the Stripe loader) starts fresh, the way it
 // does on a new page load.
 // ---------------------------------------------------------------------------
 type Mounted = { container: HTMLElement; unmount: () => Promise<void> };
@@ -134,7 +141,7 @@ async function waitUntil(cond: () => boolean | Promise<boolean>, what: string): 
   }
 }
 
-const widgetShown = (m: Mounted) => m.container.querySelector('[data-testid="hyper-stub-widget"]') !== null;
+const formShown = (m: Mounted) => m.container.querySelector('[data-testid="stripe-stub-form"]') !== null;
 
 // A checkout URL for one booking attempt (Phase 1B.5: the attempt id travels
 // in the URL, minted by the event page's Get-tickets action).
@@ -148,7 +155,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   cookieJar = "";
   browserRequests.length = 0;
-  delete window.__HYPER_STUB__;
+  delete window.__STRIPE_STUB__;
   installBrowserFetch();
 });
 
@@ -171,15 +178,15 @@ describe("[regression] checkout books once per checkout attempt under Strict Mod
     await page.unmount();
   });
 
-  it("issues one session, one booking, one payment, and renders the widget with its result", async () => {
+  it("issues one session, one booking, one payment, and renders the payment form with its result", async () => {
     const attemptId = randomUUID();
     const page = await mountCheckout(checkoutQuery("VIP", 2, attemptId));
-    await waitUntil(() => widgetShown(page), "the payment widget");
+    await waitUntil(() => formShown(page), "the payment form");
 
-    // One session identity, one booking request, one provider payment.
+    // One session identity, one booking request, one payment.
     expect(count("POST /api/guest-session")).toBe(1);
     expect(count("POST /api/orders")).toBe(1);
-    expect(providerCreates()).toBe(1);
+    expect(paymentCreates()).toBe(1);
     expect(await r.keys("guest_session:*")).toHaveLength(1);
 
     // One order, one inventory decrement (10 VIP seats, 2 reserved).
@@ -189,30 +196,34 @@ describe("[regression] checkout books once per checkout attempt under Strict Mod
     expect(await r.get(INV_KEY)).toBe(8);
     expect(await r.zcard("pending_holds")).toBe(1);
 
-    // The surviving component got THAT booking's result: the widget was given
-    // the single payment's client secret and the order's own return URL.
+    // The surviving component got THAT booking's result: the form was given
+    // the single payment's client secret, and paying returns to that order.
     const payment = getFake().getPayment(orders[0].paymentId!)!;
-    expect(window.__HYPER_STUB__?.elements?.clientSecret).toBe(payment.client_secret);
-    expect(window.__HYPER_STUB__?.unifiedCheckout?.walletReturnUrl).toBe(
+    expect(window.__STRIPE_STUB__?.elements?.clientSecret).toBe(payment.client_secret);
+    expect(window.__STRIPE_STUB__?.loadStripe?.publishableKeyPrefix).toBe("pk_test_");
+    const payButton = page.container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    await waitUntil(() => !payButton.disabled, "the pay button");
+    expect(payButton.textContent).toBe("PAY $220.00");
+    await act(async () => payButton.click());
+    expect(window.__STRIPE_STUB__?.confirmPayment?.returnUrl).toBe(
       `${window.location.origin}/confirmation/${orders[0].id}`
     );
-    expect(page.container.textContent).toContain("PAY $220.00");
 
     await page.unmount();
   });
 
   it("still makes a deliberate separate booking, under the same guest", async () => {
     const first = await mountCheckout(checkoutQuery("VIP", 2));
-    await waitUntil(() => widgetShown(first), "the first widget");
+    await waitUntil(() => formShown(first), "the first payment form");
     await first.unmount();
 
     // A new checkout visit with a NEW attempt (a fresh Get-tickets click)
     // books again.
     const second = await mountCheckout(checkoutQuery("VIP", 1));
-    await waitUntil(() => widgetShown(second), "the second widget");
+    await waitUntil(() => formShown(second), "the second payment form");
 
     expect(count("POST /api/orders")).toBe(2);
-    expect(providerCreates()).toBe(2);
+    expect(paymentCreates()).toBe(2);
     const orders = await storedOrders();
     expect(orders).toHaveLength(2);
     expect(new Set(orders.map((o) => o.ownerHash)).size).toBe(1);
@@ -233,14 +244,14 @@ describe("[regression] checkout books once per checkout attempt under Strict Mod
 
     expect(count("POST /api/orders")).toBe(1);
     expect(page.container.textContent).toContain("Only 1 VIP ticket is left.");
-    expect(widgetShown(page)).toBe(false);
-    expect(providerCreates()).toBe(0);
+    expect(formShown(page)).toBe(false);
+    expect(paymentCreates()).toBe(0);
     expect(await r.keys("order:*")).toEqual([]);
 
     await page.unmount();
   });
 
-  it("in the browse-only demo, explains it and never loads the payment SDK or books", async () => {
+  it("in the browse-only demo, explains it and never loads Stripe or books", async () => {
     process.env.CONTICX_MODE = "browse-only";
     try {
       const page = await mountCheckout(checkoutQuery("VIP", 1));
@@ -250,8 +261,8 @@ describe("[regression] checkout books once per checkout attempt under Strict Mod
       );
       expect(count("POST /api/guest-session")).toBe(1);
       expect(count("POST /api/orders")).toBe(0);
-      expect(window.__HYPER_STUB__?.loadHyper).toBeUndefined(); // SDK never loaded
-      expect(providerCreates()).toBe(0);
+      expect(window.__STRIPE_STUB__?.loadStripe).toBeUndefined();
+      expect(paymentCreates()).toBe(0);
       expect(await r.keys("*")).toEqual([]);
       await page.unmount();
     } finally {
@@ -265,7 +276,7 @@ describe("[regression] checkout books once per checkout attempt under Strict Mod
     await page.unmount(); // leave before the booking resolves
 
     await waitUntil(async () => (await r.keys("order:*")).length === 1, "the in-flight booking");
-    await waitUntil(() => providerCreates() === 1, "the provider payment");
+    await waitUntil(() => paymentCreates() === 1, "the payment");
     expect(count("POST /api/orders")).toBe(1);
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();

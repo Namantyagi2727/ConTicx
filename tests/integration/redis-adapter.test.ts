@@ -1,12 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { makeTestRedis } from "../helpers/redis";
 
-// T1A-04. Confirms the local serverless-redis-http adapter supports,
-// through the real @upstash/redis client, every command the current
-// application uses AND the Lua execution paths the Phase 1B transition
-// engine will rely on. Passing here proves the harness can exercise
-// those paths locally; it does NOT prove parity with hosted Upstash
-// (see docs/testing.md "Emulator limitations").
+// The local Redis adapter supports every command and script call the app uses,
+// through the real client. It says nothing about the hosted service (see
+// docs/testing.md).
 
 describe("local Redis adapter (serverless-redis-http)", () => {
   it("supports the commands the app uses today", async () => {
@@ -35,7 +32,7 @@ describe("local Redis adapter (serverless-redis-http)", () => {
     expect(await r.expire("demand:e", 60)).toBe(1);
   });
 
-  it("supports the Lua paths Phase 1B needs (EVAL, SCRIPT LOAD + EVALSHA)", async () => {
+  it("supports scripts (EVAL, SCRIPT LOAD + EVALSHA)", async () => {
     const r = makeTestRedis();
 
     const evalResult = await r.eval(

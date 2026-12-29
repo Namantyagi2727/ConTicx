@@ -18,7 +18,7 @@ describe("logEvent", () => {
       durationMs: 12,
       cookie: "conticx_guest=secret",
       ownerHash: "a".repeat(64),
-      clientSecret: "pay_x_secret_y",
+      clientSecret: "pi_x_secret_y",
       authorization: "Bearer x",
       body: { nested: true },
       attemptId: "a-1",
@@ -105,14 +105,14 @@ describe("request correlation", () => {
     expect(await res.json()).toEqual({ code: "ready" });
   });
 
-  it("logs an exception by class and rethrows it unchanged", async () => {
+  it("logs an exception by class and answers 503 without its message", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     const boom = new RangeError("secret detail");
-    await expect(
-      runLogged("test.op", new Request("http://x/"), async () => {
-        throw boom;
-      })
-    ).rejects.toBe(boom);
+    const res = await runLogged("test.op", new Request("http://x/"), async () => {
+      throw boom;
+    });
+    expect(res.status).toBe(503);
+    expect(await res.text()).not.toContain("secret detail");
     const [line] = captured(spy);
     expect(line).toMatchObject({ outcome: "exception", errorKind: "RangeError" });
     expect(JSON.stringify(line)).not.toContain("secret detail");

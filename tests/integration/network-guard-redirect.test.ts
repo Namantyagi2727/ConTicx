@@ -2,13 +2,11 @@ import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BlockedNetworkError } from "../setup/network-guard";
 
-// T1A-03 (redirect hardening). Verifies that the loopback-only network
-// guard — installed by tests/setup/integration.ts for this suite — does
-// not let a loopback response follow a 3xx redirect to another host.
-// Everything here is a LOCAL fixture on 127.0.0.1: no remote service is
-// ever contacted. A `/landing` endpoint records whether the client was
-// redirected onto it, so the test distinguishes "redirect refused"
-// (correct) from "redirect followed" (the gap this guards against).
+// The loopback-only guard, installed by tests/setup/integration.ts, must not
+// let a local answer send the client on to another host. Everything here is a
+// local server on 127.0.0.1; nothing remote is ever contacted. `/landing`
+// records whether the client was redirected onto it, which tells "redirect
+// refused" (right) from "redirect followed" (the gap).
 
 describe("network guard: redirects are not followed off the vetted URL", () => {
   let server: Server;

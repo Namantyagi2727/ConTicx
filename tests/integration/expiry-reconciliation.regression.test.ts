@@ -1,56 +1,51 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { POST as createOrderRoute } from "@/app/api/orders/route";
-import { POST as webhook } from "@/app/api/webhooks/hyperswitch/route";
+import { POST as webhook } from "@/app/api/webhooks/stripe/route";
 import { HOLD_EXPIRY_BATCH_SIZE } from "@/lib/constants";
+import { closeDb } from "@/lib/db";
+import { forgetInstallation, installationMatches } from "@/lib/installation";
+import { openPaymentOrder, readPaymentOrder, savePaymentId } from "@/lib/payment-orders";
 import {
   attachPaymentId,
-  clearPaymentAttempt,
+  flagForReconciliation,
   getOrder,
   getReconciliationFlag,
-  markPaymentAttempt,
   reserveAndCreateOrder,
   resetExpiryBudgetWindow,
+  updateOrderStatus,
 } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
 import { createOwnedOrder, newGuest, orderRequest } from "../helpers/guest";
 import { beforeRedisCommandOnce, failRedisCommand, rejectRequests, waitFor } from "../helpers/faults";
 import { makeOrder } from "../helpers/orders";
-import { makeTestRedis } from "../helpers/redis";
-import { makeWebhookRequest, signWebhookBody } from "../helpers/webhook";
-import { TEST_HYPERSWITCH_WEBHOOK_SECRET } from "../setup/constants";
+import { makeTestRedis, snapshotRedis } from "../helpers/redis";
+import { signedEvent } from "../helpers/webhook";
+import { TEST_DATABASE_URL } from "../setup/constants";
 
-// REGRESSION — Phase 1B.3: authoritative, bounded hold expiry.
-//
-// Converted from the INV-01 characterization, which pinned the DEFECT that
-// an expired hold whose cancel was rejected with HTTP 400 was marked
-// "succeeded" and kept its seat. Expiry now resolves every hold from the
-// AUTHORITATIVE provider status (retrieve -> bind -> shared decision), gives
-// a still-cancellable payment ONE cancellation attempt followed by a re-read,
-// and never derives succeeded or released from an HTTP response code.
-// Inconclusive outcomes retain the allocation and are flagged.
+// What happens when a hold runs out. The payment is read at Stripe, canceled
+// once if it is still open, and read again: only what Stripe then says decides,
+// never the answer to the cancel. An unsure result keeps the seat. An order
+// without a saved payment is closed in Postgres first, and only then is its
+// seat freed.
 
 const EVENT_ID = "midnight-parade";
-const TIER = "VIP";
-const INV_KEY = `inventory:${EVENT_ID}:${TIER}`;
+const INV_KEY = `inventory:${EVENT_ID}:VIP`;
 const r = makeTestRedis();
 
 beforeEach(() => {
-  // The expiry provider-time budget is shared per instance within a window;
-  // start every test with a fresh window so tests stay independent.
+  // The time budget is shared within a window; start every test with a new one.
   resetExpiryBudgetWindow();
 });
 
 afterEach(() => {
-  delete process.env.HYPERSWITCH_TIMEOUT_MS;
+  delete process.env.STRIPE_TIMEOUT_MS;
   delete process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS;
 });
 
-async function createOrder(): Promise<{ orderId: string; paymentId: string }> {
-  const { orderId, paymentId } = await createOwnedOrder();
-  return { orderId, paymentId };
-}
+const createOrder = () => createOwnedOrder();
 
 // Push an order's hold into the past and re-score its index entry so the
 // next lazy-expiry pass selects it.
@@ -79,22 +74,23 @@ async function inIndex(orderId: string): Promise<boolean> {
   return (await r.zscore("pending_holds", orderId)) !== null;
 }
 
-function cancelCalls(): number {
-  return getFake().calls.filter((c) => c.path.endsWith("/cancel")).length;
-}
-
-function paymentReads(): number {
-  return getFake().calls.filter((c) => c.method === "GET" && c.path.startsWith("/payments/")).length;
-}
-
 async function inReconcileIndex(orderId: string): Promise<boolean> {
   return (await r.zscore("reconcile_needed", orderId)) !== null;
 }
 
-// An expired, pending order with NO payment id, written as raw Redis state
-// (as a pre-phase "legacy" record would be): no init record, no attempt
-// marker, nothing but the order, its hold entry, and the tier counter.
-async function seedLegacyUnattachedExpiredOrder(): Promise<string> {
+const cancelCalls = () => getFake().cancelCalls().length;
+// Everything about payments; a server's first pass also reads the account once.
+const paymentCalls = () => getFake().calls.filter((c) => c.path.startsWith("/v1/payment_intents")).length;
+const accountCalls = () => getFake().calls.filter((c) => c.path === "/v1/account").length;
+const flagOf = async (orderId: string) => (await getReconciliationFlag(orderId))?.reason;
+
+function paymentReads(): number {
+  return getFake().calls.filter((c) => c.method === "GET" && c.path.startsWith("/v1/payment_intents/")).length;
+}
+
+// An expired order without a payment, as plain Redis data: what is left when
+// the booking stopped right after the reservation, before Postgres knew of it.
+async function seedStrandedOrder(): Promise<string> {
   const order = makeOrder({ holdExpiresAt: Date.now() - 60_000 });
   await r.set(`order:${order.id}`, order);
   await r.zadd("pending_holds", { score: order.holdExpiresAt, member: order.id });
@@ -102,100 +98,148 @@ async function seedLegacyUnattachedExpiredOrder(): Promise<string> {
   return order.id;
 }
 
-// Same state, but created through the current atomic store path.
-async function seedNewUnattachedExpiredOrder(): Promise<string> {
+// The same through the real reservation, with its row in Postgres.
+async function seedUnpaidExpiredOrder(): Promise<string> {
   const order = makeOrder({ holdExpiresAt: Date.now() - 60_000 });
   expect(await reserveAndCreateOrder(order, 10)).toBe("created");
+  expect(await openPaymentOrder(order)).toBe("open");
   return order.id;
+}
+
+// Runs `hook` once, between Redis answering the read of this order and the app
+// seeing the answer: the app then works with an outdated copy.
+function afterOrderReadOnce(orderId: string, hook: () => Promise<void>): () => void {
+  const previous = globalThis.fetch;
+  let fired = false;
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const res = await previous(input, init);
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (!fired && body.includes(`"order:${orderId}"`) && /"get"/i.test(body)) {
+      fired = true;
+      await hook();
+    }
+    return res;
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = previous;
+    expect(fired).toBe(true); // or the test did not test anything
+  };
 }
 
 const isReconcileRecord = (b: string) => b.includes('"EVAL"') && b.includes("RECONCILE:");
 
 // ---------------------------------------------------------------------------
 
-describe("[regression] INV-01: a cancellation response never decides the outcome", () => {
-  it("cancel 400 followed by an authoritative 'succeeded' marks paid and releases nothing", async () => {
-    const { orderId, paymentId } = await createOrder();
+describe("[regression] a cancellation response never decides the outcome", () => {
+  it("cancel refused, then an authoritative 'succeeded': paid, and nothing released", async () => {
+    const { orderId } = await createOrder();
     const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "processing"; // looks cancellable
-    getFake().cancelRejectsWith400 = true;
-    getFake().statusAfterCancel400 = "succeeded"; // it just moved on
+    getFake().cancelRefused = true;
+    getFake().statusAfterRefusedCancel = "succeeded"; // the buyer paid at that moment
     await expireHold(orderId);
 
     await runExpiryPass();
 
     expect(cancelCalls()).toBe(1);
-    expect(await statusOf(orderId)).toBe("succeeded"); // from the re-read, not the 400
+    expect(await statusOf(orderId)).toBe("succeeded"); // from the re-read, not the refusal
     expect(await counter()).toBe(afterReserve); // seat kept
   });
 
-  it("cancel 400 followed by a retryable 'failed' retains the seat, flags it, and never marks paid", async () => {
-    const { orderId, paymentId } = await createOrder();
-    const afterReserve = await counter();
-    getFake().manualRetryEnabled = true;
-    getFake().getPayment(paymentId)!.status = "processing";
-    getFake().cancelRejectsWith400 = true;
-    getFake().statusAfterCancel400 = "failed";
-    await expireHold(orderId);
+  it.each(["requires_payment_method", "requires_action", "processing"])(
+    "cancel refused and the payment still '%s': seat kept, flagged, never paid",
+    async (status) => {
+      const { orderId, paymentId } = await createOrder();
+      const afterReserve = await counter();
+      getFake().getPayment(paymentId)!.status = status;
+      getFake().cancelRefused = true;
+      await expireHold(orderId);
 
+      await runExpiryPass();
+
+      expect(cancelCalls()).toBe(1);
+      expect(await statusOf(orderId)).toBe("pending");
+      expect(await counter()).toBe(afterReserve);
+      expect((await getReconciliationFlag(orderId))?.reason).toBe("cancel_then_not_final");
+      expect(await inIndex(orderId)).toBe(true); // tried again by a later pass
+      expect(await inReconcileIndex(orderId)).toBe(true);
+
+      // Later news about the payment still settles it.
+      getFake().pay(paymentId);
+      expect((await webhook(signedEvent({ paymentId }))).status).toBe(200);
+      expect(await statusOf(orderId)).toBe("succeeded");
+      expect(await counter()).toBe(afterReserve);
+    }
+  );
+
+  it("cancel refused once: a later pass cancels it after all and frees the seat once", async () => {
+    const { orderId } = await createOrder();
+    const afterReserve = await counter();
+    getFake().cancelRefused = true;
+    await expireHold(orderId);
+    const scoreBefore = Number(await r.zscore("pending_holds", orderId));
+    await runExpiryPass();
+    // Behind the other holds, so one that never settles can't starve them.
+    expect(Number(await r.zscore("pending_holds", orderId))).toBeGreaterThan(scoreBefore);
+
+    getFake().cancelRefused = false;
+    await runExpiryPass();
     await runExpiryPass();
 
-    expect(await statusOf(orderId)).toBe("pending"); // retained, not succeeded
-    expect(await counter()).toBe(afterReserve); // not released either
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("payment_failed_retryable");
-    expect(await inIndex(orderId)).toBe(false); // stops reprocessing
-  });
-
-  it("cancel 400 followed by a final 'failed' releases the seat once", async () => {
-    const { orderId, paymentId } = await createOrder();
-    const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "processing";
-    getFake().cancelRejectsWith400 = true;
-    getFake().statusAfterCancel400 = "failed";
-    await expireHold(orderId);
-
-    await runExpiryPass();
-
-    expect(await statusOf(orderId)).toBe("failed");
+    expect(await statusOf(orderId)).toBe("expired");
     expect(await counter()).toBe(afterReserve + 1);
     expect(await inIndex(orderId)).toBe(false);
   });
 
-  it("cancel 400 with the payment still processing retains, flags, and never marks paid", async () => {
-    // The original INV-01 scenario: before Phase 1B.3 this became 'succeeded'.
-    const { orderId, paymentId } = await createOrder();
+  it("cancel refused because it already was canceled: the seat is released once", async () => {
+    const { orderId } = await createOrder();
     const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "processing";
-    getFake().cancelRejectsWith400 = true; // status unchanged by the 400
+    getFake().cancelRefused = true;
+    getFake().statusAfterRefusedCancel = "canceled";
     await expireHold(orderId);
 
     await runExpiryPass();
+    await runExpiryPass();
 
-    expect(cancelCalls()).toBe(1);
-    expect(await statusOf(orderId)).toBe("pending");
-    expect(await counter()).toBe(afterReserve);
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("cancel_then_not_final");
+    expect(await statusOf(orderId)).toBe("expired");
+    expect(await counter()).toBe(afterReserve + 1);
     expect(await inIndex(orderId)).toBe(false);
   });
 });
 
-describe("[regression] confirmed provider finality releases exactly once", () => {
+describe("[regression] confirmed finality at Stripe releases exactly once", () => {
   it("a successful cancellation confirmed by the re-read releases the seat once", async () => {
-    const { orderId } = await createOrder(); // status requires_payment_method
+    const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
     await expireHold(orderId);
 
     await runExpiryPass();
 
     expect(cancelCalls()).toBe(1);
-    expect(await statusOf(orderId)).toBe("failed");
+    expect(getFake().getPayment(paymentId)!.status).toBe("canceled"); // nobody can pay it any more
+    expect(await statusOf(orderId)).toBe("expired");
     expect(await counter()).toBe(afterReserve + 1);
   });
 
-  it("a payment the provider already reports 'expired' is released without a cancel", async () => {
+  it("a declined card keeps the seat until the hold ends, then it is released once", async () => {
     const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "expired";
+    getFake().pay(paymentId, "declined");
+
+    await runExpiryPass(); // the hold still runs
+    expect(cancelCalls()).toBe(0);
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(afterReserve);
+
+    await expireHold(orderId);
+    await runExpiryPass();
+    expect(await statusOf(orderId)).toBe("expired");
+    expect(await counter()).toBe(afterReserve + 1);
+  });
+
+  it("a payment Stripe already reports as canceled is released without another cancel", async () => {
+    const { orderId, paymentId } = await createOrder();
+    const afterReserve = await counter();
+    getFake().getPayment(paymentId)!.status = "canceled";
     await expireHold(orderId);
 
     await runExpiryPass();
@@ -213,14 +257,14 @@ describe("[regression] confirmed provider finality releases exactly once", () =>
     await Promise.all([runExpiryPass(), runExpiryPass()]);
     await runExpiryPass();
 
-    expect(await statusOf(orderId)).toBe("failed");
+    expect(await statusOf(orderId)).toBe("expired");
     expect(await counter()).toBe(afterReserve + 1); // never +2
     expect(cancelCalls()).toBe(1);
   });
 });
 
 describe("[regression] inconclusive evidence retains the allocation", () => {
-  it("cancellation succeeded but the re-read is inconclusive: retained and flagged", async () => {
+  it("canceled, but the re-read is inconclusive: retained and flagged", async () => {
     const { orderId } = await createOrder();
     const afterReserve = await counter();
     getFake().getFailsAfterCancel = true; // first read fine, re-read 500s
@@ -231,107 +275,129 @@ describe("[regression] inconclusive evidence retains the allocation", () => {
     expect(cancelCalls()).toBe(1);
     expect(await statusOf(orderId)).toBe("pending");
     expect(await counter()).toBe(afterReserve);
-    expect((await getReconciliationFlag(orderId))?.reason).toBe(
-      "cancel_issued_retrieve_inconclusive"
-    );
-    // Kept in the index so a later pass can confirm once the provider answers.
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("cancel_issued_retrieve_inconclusive");
     expect(await inIndex(orderId)).toBe(true);
+
+    // A later pass can confirm it once Stripe answers.
+    getFake().getFailsAfterCancel = false;
+    await runExpiryPass();
+    expect(await counter()).toBe(afterReserve + 1);
   });
 
-  for (const [label, setup] of [
+  it.each<[string, () => void]>([
     ["non-JSON", () => (getFake().getReturnsNonJson = true)],
     ["5xx", () => (getFake().getReturns500 = true)],
-    [
-      "timeout",
-      () => {
-        getFake().delayMs = 300;
-        process.env.HYPERSWITCH_TIMEOUT_MS = "50";
-      },
-    ],
-  ] as const) {
-    it(`a ${label} provider read guesses no terminal outcome and makes no cancel`, async () => {
-      const { orderId } = await createOrder();
-      const afterReserve = await counter();
-      await expireHold(orderId);
-      setup();
-
-      await runExpiryPass();
-
-      expect(cancelCalls()).toBe(0);
-      expect(await statusOf(orderId)).toBe("pending");
-      expect(await counter()).toBe(afterReserve);
-      expect(await inIndex(orderId)).toBe(true); // transient: retried next pass
-    });
-  }
-
-  it("a binding mismatch guesses no terminal outcome; retained and flagged", async () => {
+    ["timeout", () => {
+      getFake().delayMs = 300;
+      process.env.STRIPE_TIMEOUT_MS = "50";
+    }],
+  ])("a %s answer guesses no terminal outcome and makes no cancel", async (_, breakStripe) => {
+    // Canceled at Stripe, so a guess would free the seat.
     const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "succeeded";
-    getFake().getPayment(paymentId)!.amount = 1; // != stored amountCents
+    getFake().getPayment(paymentId)!.status = "canceled";
+    await expireHold(orderId);
+    breakStripe();
+
+    await runExpiryPass();
+
+    expect(cancelCalls()).toBe(0);
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(afterReserve);
+    expect(await inIndex(orderId)).toBe(true); // retried next pass
+  });
+
+  it.each([
+    ["succeeded", "money_without_order_amount_mismatch"],
+    ["canceled", "amount_mismatch"],
+    ["requires_payment_method", "amount_mismatch"],
+  ])("a '%s' payment over another amount decides nothing; retained and flagged", async (status, reason) => {
+    const { orderId, paymentId } = await createOrder();
+    const afterReserve = await counter();
+    Object.assign(getFake().getPayment(paymentId)!, { status, amount: 1 });
     await expireHold(orderId);
 
     await runExpiryPass();
 
-    expect(await statusOf(orderId)).toBe("pending"); // not paid despite 'succeeded'
-    expect(await counter()).toBe(afterReserve);
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("amount_mismatch");
-    expect(await inIndex(orderId)).toBe(false);
-  });
-});
-
-describe("[regression] expired order without an attached payment id is never released", () => {
-  it("retains and flags a LEGACY pending order with no payment id and no attempt marker", async () => {
-    const orderId = await seedLegacyUnattachedExpiredOrder();
-    const before = await counter();
-
-    await runExpiryPass();
-
-    expect(await statusOf(orderId)).toBe("pending"); // not expired
-    expect(await counter()).toBe(before); // marker absence released nothing
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("no_payment_id_unresolved");
-    expect(await inIndex(orderId)).toBe(false); // moved out of pending work...
-    expect(await inReconcileIndex(orderId)).toBe(true); // ...into the reconciliation set
-  });
-
-  it("retains and flags a NEW pending order with no payment id and no attempt marker", async () => {
-    const orderId = await seedNewUnattachedExpiredOrder();
-    const before = await counter();
-
-    await runExpiryPass();
-
+    expect(cancelCalls()).toBe(0);
     expect(await statusOf(orderId)).toBe("pending");
-    expect(await counter()).toBe(before);
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("no_payment_id_unresolved");
+    expect(await counter()).toBe(afterReserve);
+    expect((await getReconciliationFlag(orderId))?.reason).toBe(reason);
+    expect(await inIndex(orderId)).toBe(false);
     expect(await inReconcileIndex(orderId)).toBe(true);
   });
 
-  it("records the attempt marker only as a diagnostic in the reason", async () => {
-    const orderId = await seedNewUnattachedExpiredOrder();
-    await markPaymentAttempt(orderId);
-    const before = await counter();
+  it("a saved payment Stripe says it doesn't know frees nothing; retained and flagged", async () => {
+    const { orderId } = await createOrder();
+    const afterReserve = await counter();
+    const stored = (await r.get<Order>(`order:${orderId}`))!;
+    await r.set(`order:${orderId}`, { ...stored, paymentId: "pi_not_there" });
+    await expireHold(orderId);
 
     await runExpiryPass();
 
     expect(await statusOf(orderId)).toBe("pending");
-    expect(await counter()).toBe(before);
-    expect((await getReconciliationFlag(orderId))?.reason).toBe("no_payment_id_attempt_marked");
+    expect(await counter()).toBe(afterReserve);
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("provider_unknown_payment");
+    expect(await inReconcileIndex(orderId)).toBe(true);
+  });
+});
+
+describe("[regression] an expired order without a saved payment", () => {
+  it.each([
+    ["Postgres never heard of", seedStrandedOrder],
+    ["has an open row in Postgres", seedUnpaidExpiredOrder],
+  ])("that %s is closed there and its seat freed once", async (_, seed) => {
+    const orderId = await seed();
+    const before = await counter();
+
+    await Promise.all([runExpiryPass(), runExpiryPass()]);
+    await runExpiryPass();
+
+    expect(await readPaymentOrder(orderId)).toMatchObject({ paymentId: null, closed: "hold_expired" });
+    expect(await statusOf(orderId)).toBe("expired");
+    expect(await counter()).toBe(before + 1);
+    expect(await inIndex(orderId)).toBe(false);
+    expect(await getReconciliationFlag(orderId)).toBeNull(); // nothing left for a person
+    expect(paymentCalls()).toBe(0);
+    // Free for good: no payment can be saved for it now.
+    expect(await savePaymentId(orderId, "pi_too_late")).toBe("closed");
   });
 
-  it("does not act on a stale snapshot: attach + marker clear landing mid-expiry is preserved", async () => {
-    // Creation in progress: order persisted, attempt marker set, payment id
-    // not yet attached. Expiry reads the order (no payment id); then, right
-    // before expiry's next command (the marker check), creation attaches the
-    // payment id and clears the marker. Pre-correction, expiry saw "no
-    // marker" and released the seat from its stale read.
-    const orderId = await seedNewUnattachedExpiredOrder();
-    await markPaymentAttempt(orderId);
+  it("does not act on a stale snapshot: a payment saved mid-expiry is kept and settled", async () => {
+    // Expiry reads the order without a payment id. Before it acts on that, the
+    // booking saves the id and the buyer pays.
+    const orderId = await seedUnpaidExpiredOrder();
     const before = await counter();
+    getFake().seedPayment({ id: "pi_saved_late", orderId, amount: 11000, status: "succeeded" });
+    const dispose = afterOrderReadOnce(orderId, async () => {
+      expect(await savePaymentId(orderId, "pi_saved_late")).toBe("saved");
+      expect(await attachPaymentId(orderId, "pi_saved_late")).toBe("ok");
+    });
+    try {
+      await runExpiryPass();
+    } finally {
+      dispose();
+    }
+
+    expect(await r.get(`order:${orderId}`)).toMatchObject({ paymentId: "pi_saved_late", status: "succeeded" });
+    expect(await counter()).toBe(before);
+    expect(await getReconciliationFlag(orderId)).toBeNull();
+    expect((await readPaymentOrder(orderId))?.closed).toBeNull();
+  });
+
+  it("does not free the seat when Redis has a payment that Postgres doesn't, and settles it later", async () => {
+    // Must not happen: the two stores disagree. Then Stripe decides.
+    const orderId = await seedUnpaidExpiredOrder();
+    const before = await counter();
+    getFake().seedPayment({ id: "pi_only_redis", orderId, amount: 11000, status: "succeeded" });
     const dispose = beforeRedisCommandOnce(
-      (b) => b.includes('"EXISTS"') && b.includes(`PAYMENT_ATTEMPT:${orderId.toUpperCase()}`),
+      (b) => b.includes('"EVAL"') && b.includes('"EXPIRED"'),
       async () => {
-        expect(await attachPaymentId(orderId, "pay_attached_late")).toBe("ok");
-        await clearPaymentAttempt(orderId);
+        // The Redis client is still sending its batch; without this turn the
+        // hook's own command would join that batch and wait for itself.
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(await attachPaymentId(orderId, "pi_only_redis")).toBe("ok");
       }
     );
     try {
@@ -340,68 +406,55 @@ describe("[regression] expired order without an attached payment id is never rel
       dispose();
     }
 
-    const stored = (await r.get<Order>(`order:${orderId}`))!;
-    expect(stored.paymentId).toBe("pay_attached_late"); // attachment not overwritten
-    expect(stored.status).toBe("pending"); // status not overwritten
-    expect(await counter()).toBe(before); // nothing released
-    expect(await getReconciliationFlag(orderId)).toBeNull(); // HAS_PAYMENT: no flag
-    expect(await inIndex(orderId)).toBe(true); // still pending work...
+    expect(await r.get(`order:${orderId}`)).toMatchObject({ paymentId: "pi_only_redis", status: "pending" });
+    expect(await counter()).toBe(before);
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("closed_order_has_payment");
+    expect(await inIndex(orderId)).toBe(true);
 
-    // ...so a later pass resolves it from verified provider evidence.
-    getFake().seedPayment({
-      payment_id: "pay_attached_late",
-      status: "succeeded",
-      amount: 11000,
-      currency: "USD",
-      metadata: { orderId },
-    });
     await runExpiryPass();
-
     expect(await statusOf(orderId)).toBe("succeeded");
     expect(await counter()).toBe(before);
   });
 
-  it("a later verified payment outcome still resolves a retained, flagged order", async () => {
-    const orderId = await seedLegacyUnattachedExpiredOrder();
+  it("closed in Postgres but not freed in Redis: the next pass frees it, once", async () => {
+    const orderId = await seedUnpaidExpiredOrder();
     const before = await counter();
+    const dispose = failRedisCommand((b) => b.includes('"EVAL"'));
+    try {
+      await runExpiryPass();
+    } finally {
+      dispose();
+    }
+    expect((await readPaymentOrder(orderId))?.closed).toBe("hold_expired");
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await counter()).toBe(before);
+    expect(await inIndex(orderId)).toBe(true);
+
     await runExpiryPass();
-    expect(await inReconcileIndex(orderId)).toBe(true);
-
-    // The payment id is attached later and a verified success arrives.
-    expect(await attachPaymentId(orderId, "pay_found_later")).toBe("ok");
-    getFake().seedPayment({
-      payment_id: "pay_found_later",
-      status: "succeeded",
-      amount: 11000,
-      currency: "USD",
-      metadata: { orderId },
-    });
-    const raw = JSON.stringify({
-      event_id: `evt_${randomUUID()}`,
-      event_type: "payment_succeeded",
-      content: { object: { payment_id: "pay_found_later" } },
-    });
-    const res = await webhook(
-      makeWebhookRequest(raw, signWebhookBody(raw, TEST_HYPERSWITCH_WEBHOOK_SECRET))
-    );
-
-    expect(res.status).toBe(200);
-    expect(await statusOf(orderId)).toBe("succeeded");
-    expect(await counter()).toBe(before); // seat kept, never released
+    await runExpiryPass();
+    expect(await statusOf(orderId)).toBe("expired");
+    expect(await counter()).toBe(before + 1);
   });
 
-  it("the order route clears the attempt marker once the payment id is attached", async () => {
-    const { orderId } = await createOrder();
-    expect(await r.exists(`payment_attempt:${orderId}`)).toBe(0);
+  it("is kept and flagged when the seat counter is gone, instead of inventing one", async () => {
+    const orderId = await seedStrandedOrder();
+    await r.del(INV_KEY);
+
+    await runExpiryPass();
+
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await r.exists(INV_KEY)).toBe(0);
+    expect((await getReconciliationFlag(orderId))?.reason).toBe("expiry_release_failed");
+    expect(await inReconcileIndex(orderId)).toBe(true);
   });
 });
 
 describe("[regression] inconclusive cancellation outcomes are recorded", () => {
   it("a cancel timeout retains, flags, keeps the hold eligible, and a later pass resolves it", async () => {
-    const { orderId, paymentId } = await createOrder(); // requires_payment_method
+    const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
-    getFake().cancelDelayMs = 400; // the provider still applies it, late
-    process.env.HYPERSWITCH_TIMEOUT_MS = "100";
+    getFake().cancelDelayMs = 400; // Stripe still applies it
+    process.env.STRIPE_TIMEOUT_MS = "100";
     await expireHold(orderId);
 
     await runExpiryPass();
@@ -414,10 +467,10 @@ describe("[regression] inconclusive cancellation outcomes are recorded", () => {
     expect(await inReconcileIndex(orderId)).toBe(true); // and discoverable
 
     // The cancellation was in fact processed; the next pass reads that.
-    await waitFor(() => getFake().getPayment(paymentId)!.status === "cancelled");
+    await waitFor(() => getFake().getPayment(paymentId)!.status === "canceled");
     await runExpiryPass();
 
-    expect(await statusOf(orderId)).toBe("failed");
+    expect(await statusOf(orderId)).toBe("expired");
     expect(await counter()).toBe(afterReserve + 1);
   });
 
@@ -432,12 +485,41 @@ describe("[regression] inconclusive cancellation outcomes are recorded", () => {
       dispose();
     }
 
-    expect(cancelCalls()).toBe(0); // never reached the provider
+    expect(cancelCalls()).toBe(0); // never reached Stripe
     expect(await statusOf(orderId)).toBe("pending");
     expect(await counter()).toBe(afterReserve);
     expect((await getReconciliationFlag(orderId))?.reason).toBe("cancel_outcome_unknown");
     expect(await inIndex(orderId)).toBe(true);
   });
+
+  it.each([408, 409, 425, 429, 500, 503])(
+    "a cancel answered with %i is as unsure as no answer: kept, flagged, and freed by a later pass",
+    async (status) => {
+      const { orderId } = await createOrder();
+      const afterReserve = await counter();
+      await expireHold(orderId);
+      const previous = globalThis.fetch;
+      globalThis.fetch = ((input: string, init?: RequestInit) =>
+        String(input).endsWith("/cancel")
+          ? Promise.resolve(Response.json({ error: { type: "api_error", message: "injected" } }, { status }))
+          : previous(input, init)) as typeof fetch;
+      try {
+        await runExpiryPass();
+      } finally {
+        globalThis.fetch = previous;
+      }
+
+      expect(await statusOf(orderId)).toBe("pending");
+      expect(await counter()).toBe(afterReserve);
+      expect(await flagOf(orderId)).toBe("cancel_outcome_unknown");
+      expect(await inIndex(orderId)).toBe(true);
+      expect(await inReconcileIndex(orderId)).toBe(true);
+
+      await runExpiryPass();
+      expect(await statusOf(orderId)).toBe("expired");
+      expect(await counter()).toBe(afterReserve + 1);
+    }
+  );
 
   it("if recording the cancel-outcome flag fails, the hold stays in pending work untouched", async () => {
     const { orderId } = await createOrder();
@@ -460,28 +542,163 @@ describe("[regression] inconclusive cancellation outcomes are recorded", () => {
     expect(await r.zscore("pending_holds", orderId)).toBe(scoreBefore); // ...so not moved
   });
 
-  it("if recording fails for a payment-less order, it is not dequeued", async () => {
-    const orderId = await seedLegacyUnattachedExpiredOrder();
-    const before = await counter();
+  it.each(["succeeded", "canceled"])(
+    "if recording fails for a '%s' payment that doesn't fit the order, it is not dequeued",
+    async (status) => {
+      const { orderId, paymentId } = await createOrder();
+      const afterReserve = await counter();
+      Object.assign(getFake().getPayment(paymentId)!, { status, amount: 1 });
+      await expireHold(orderId);
+      const dispose = failRedisCommand(isReconcileRecord);
+      try {
+        await runExpiryPass();
+      } finally {
+        dispose();
+      }
+
+      expect(await statusOf(orderId)).toBe("pending");
+      expect(await counter()).toBe(afterReserve);
+      expect(await getReconciliationFlag(orderId)).toBeNull();
+      expect(await inIndex(orderId)).toBe(true); // still discoverable as pending work
+    }
+  );
+});
+
+describe("an expired hold whose order is missing from Redis", () => {
+  async function seedLostOrder(): Promise<string> {
+    const orderId = randomUUID();
+    await r.set(INV_KEY, 9);
+    await r.zadd("pending_holds", { score: Date.now() - 60_000, member: orderId });
+    return orderId;
+  }
+
+  it("is flagged before it leaves the queue, and no seat is freed on a guess", async () => {
+    const orderId = await seedLostOrder();
+    await runExpiryPass();
+    expect(await flagOf(orderId)).toBe("order_missing");
+    expect(await inReconcileIndex(orderId)).toBe(true);
+    expect(await inIndex(orderId)).toBe(false);
+    expect(await counter()).toBe(9);
+  });
+
+  it("stays in the queue when the flag can't be written", async () => {
+    const orderId = await seedLostOrder();
     const dispose = failRedisCommand(isReconcileRecord);
     try {
       await runExpiryPass();
     } finally {
       dispose();
     }
+    expect(await inIndex(orderId)).toBe(true);
+    await runExpiryPass();
+    expect(await flagOf(orderId)).toBe("order_missing");
+  });
 
-    expect(await statusOf(orderId)).toBe("pending");
-    expect(await counter()).toBe(before);
-    expect(await getReconciliationFlag(orderId)).toBeNull();
-    expect(await inIndex(orderId)).toBe(true); // still discoverable as pending work
+  it("is not confused with an order that is simply finished, which leaves without a flag", async () => {
+    const { orderId } = await createOrder();
+    await updateOrderStatus(orderId, "succeeded");
+    await r.zadd("pending_holds", { score: Date.now() - 60_000, member: orderId });
+    await runExpiryPass();
+    expect(await inIndex(orderId)).toBe(false);
+    expect(await flagOf(orderId)).toBeUndefined();
   });
 });
 
-describe("[regression] webhook success racing expiry", () => {
+describe("a flag about money is never replaced by a lesser one", () => {
+  it("survives expiry flagging the same order, whether or not the hold leaves the queue", async () => {
+    const MONEY = "money_without_order_payment_order_mismatch";
+    const { orderId, paymentId } = await createOrder();
+    getFake().seedPayment({ id: "pi_second", orderId, amount: 11000, status: "succeeded" });
+    await webhook(signedEvent({ paymentId: "pi_second" }));
+    expect(await flagOf(orderId)).toBe(MONEY);
+    await expireHold(orderId);
+
+    const dispose = rejectRequests((url) => url.endsWith("/cancel"));
+    try {
+      await runExpiryPass(); // would flag cancel_outcome_unknown
+    } finally {
+      dispose();
+    }
+    expect(await flagOf(orderId)).toBe(MONEY);
+    expect(await inIndex(orderId)).toBe(true);
+
+    getFake().getPayment(paymentId)!.amount = 1;
+    await runExpiryPass(); // would flag amount_mismatch, and dequeues
+    expect(await flagOf(orderId)).toBe(MONEY);
+    expect(await inIndex(orderId)).toBe(false);
+    expect(await inReconcileIndex(orderId)).toBe(true);
+  });
+
+  it("also keeps a payment that came after the order had ended", async () => {
+    const { orderId, paymentId } = await createOrder();
+    await updateOrderStatus(orderId, "expired");
+    getFake().pay(paymentId);
+    await webhook(signedEvent({ paymentId }));
+    expect(await flagOf(orderId)).toBe("conflict_succeeded_over_expired");
+    await flagForReconciliation(orderId, "cancel_outcome_unknown");
+    expect(await flagOf(orderId)).toBe("conflict_succeeded_over_expired");
+  });
+
+  it("does replace a lesser flag when money turns up", async () => {
+    const { orderId } = await createOrder();
+    await flagForReconciliation(orderId, "cancel_outcome_unknown");
+    getFake().seedPayment({ id: "pi_second", orderId, amount: 11000, status: "succeeded" });
+    await webhook(signedEvent({ paymentId: "pi_second" }));
+    expect(await flagOf(orderId)).toBe("money_without_order_payment_order_mismatch");
+  });
+});
+
+describe("expiry touches no hold until the installation is confirmed", () => {
+  // One hold with an open payment and one that never got one, seen by a server
+  // that has just started.
+  async function twoExpiredHolds(): Promise<string[]> {
+    const paid = await createOrder();
+    const order = makeOrder();
+    expect(await reserveAndCreateOrder(order, 10)).toBe("created");
+    expect(await openPaymentOrder(order)).toBe("open");
+    await expireHold(paid.orderId);
+    await expireHold(order.id);
+    forgetInstallation();
+    return [paid.orderId, order.id];
+  }
+
+  it.each<[string, () => void, () => void]>([
+    ["belongs to another Stripe account", () => (getFake().accountId = "acct_other"), () => (getFake().accountId = "acct_fake")],
+    ["can't be checked", () => (getFake().accountReturns500 = true), () => (getFake().accountReturns500 = false)],
+  ])("does nothing when it %s, and works again afterwards", async (_, breakIt, repair) => {
+    const ids = await twoExpiredHolds();
+    const seats = await counter();
+    const redisBefore = await snapshotRedis(r);
+    const callsBefore = paymentCalls();
+    breakIt();
+
+    await expect(runExpiryPass()).resolves.toBeUndefined();
+
+    expect(await snapshotRedis(r)).toBe(redisBefore);
+    expect(paymentCalls()).toBe(callsBefore); // nothing canceled at a foreign account
+    expect((await readPaymentOrder(ids[1]))?.closed).toBeNull();
+
+    repair();
+    await runExpiryPass();
+    for (const id of ids) expect(await statusOf(id)).toBe("expired");
+    expect(await counter()).toBe(seats + 2);
+  });
+
+  it("asks for the account once per server, not once per pass", async () => {
+    await twoExpiredHolds();
+    const before = accountCalls();
+    await runExpiryPass();
+    await expireHold((await createOrder()).orderId);
+    await runExpiryPass();
+    expect(accountCalls() - before).toBe(1);
+  });
+});
+
+describe("[regression] webhook racing expiry", () => {
   it("expiry that finds the payment already succeeded marks paid and releases nothing", async () => {
     const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
     await expireHold(orderId);
 
     await runExpiryPass();
@@ -494,25 +711,32 @@ describe("[regression] webhook success racing expiry", () => {
   it("a webhook success that lands first leaves expiry a no-op with consistent inventory", async () => {
     const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
-    getFake().getPayment(paymentId)!.status = "succeeded";
+    getFake().pay(paymentId);
     await expireHold(orderId);
 
-    const raw = JSON.stringify({
-      event_id: `evt_${randomUUID()}`,
-      event_type: "payment_succeeded",
-      content: { object: { payment_id: paymentId } },
-    });
-    const res = await webhook(
-      makeWebhookRequest(raw, signWebhookBody(raw, TEST_HYPERSWITCH_WEBHOOK_SECRET))
-    );
-    expect(res.status).toBe(200);
-
+    expect((await webhook(signedEvent({ paymentId }))).status).toBe(200);
     await runExpiryPass();
 
     expect(await statusOf(orderId)).toBe("succeeded");
     expect(await counter()).toBe(afterReserve);
     expect(cancelCalls()).toBe(0);
     expect(await inIndex(orderId)).toBe(false);
+  });
+
+  it("a message about a canceled payment and expiry at the same moment free the seat once", async () => {
+    const { orderId, paymentId } = await createOrder();
+    const afterReserve = await counter();
+    getFake().getPayment(paymentId)!.status = "canceled";
+    await expireHold(orderId);
+
+    await Promise.all([
+      webhook(signedEvent({ paymentId, type: "payment_intent.canceled" })),
+      runExpiryPass(),
+      webhook(signedEvent({ paymentId, type: "payment_intent.canceled" })),
+    ]);
+
+    expect(await statusOf(orderId)).toBe("expired");
+    expect(await counter()).toBe(afterReserve + 1);
   });
 });
 
@@ -528,46 +752,43 @@ describe("[regression] lazy expiry work is bounded", () => {
       await r.zadd("pending_holds", { score: base + i, member: order.id });
     }
 
-    // These seeded orders have no payment id, so each processed one is
-    // retained and moved to the reconciliation set — never released.
+    // None has a payment, so each one that is processed frees its seat.
     await runExpiryPass();
     expect(await r.zcard("pending_holds")).toBe(backlog - HOLD_EXPIRY_BATCH_SIZE);
-    expect(await r.zcard("reconcile_needed")).toBe(HOLD_EXPIRY_BATCH_SIZE);
-    expect(await counter(gaKey)).toBe(10);
+    expect(await counter(gaKey)).toBe(10 + HOLD_EXPIRY_BATCH_SIZE);
 
     await runExpiryPass();
     expect(await r.zcard("pending_holds")).toBe(0);
-    expect(await r.zcard("reconcile_needed")).toBe(backlog);
-    expect(await counter(gaKey)).toBe(10);
+    expect(await counter(gaKey)).toBe(10 + backlog);
   });
 
-  it("each held order costs at most three provider calls in a pass (read, cancel, re-read)", async () => {
+  it("each held order costs at most three calls to Stripe in a pass (read, cancel, re-read)", async () => {
     const { orderId } = await createOrder();
     getFake().getFailsAfterCancel = true; // forces the longest path
     await expireHold(orderId);
-    const before = getFake().calls.length;
+    const before = paymentCalls();
 
     await runExpiryPass();
 
-    expect(getFake().calls.length - before).toBe(3);
+    expect(paymentCalls() - before).toBe(3);
   });
 });
 
-describe("[regression] expiry provider-time budget", () => {
+describe("[regression] expiry time budget", () => {
   // Creates n orders FIRST (each creation runs its own expiry pass), then
-  // makes each payment authoritatively succeeded and expires every hold.
-  async function expiredSucceededOrders(n: number): Promise<string[]> {
+  // pays each one at Stripe and expires every hold.
+  async function expiredPaidOrders(n: number): Promise<string[]> {
     const created: { orderId: string; paymentId: string }[] = [];
     for (let i = 0; i < n; i++) created.push(await createOrder());
     for (const { orderId, paymentId } of created) {
-      getFake().getPayment(paymentId)!.status = "succeeded";
+      getFake().pay(paymentId);
       await expireHold(orderId);
     }
     return created.map((c) => c.orderId);
   }
 
-  it("a slow provider exhausts the pass budget without starting the remaining work", async () => {
-    const ids = await expiredSucceededOrders(4);
+  it("a slow Stripe exhausts the pass budget without starting the remaining work", async () => {
+    const ids = await expiredPaidOrders(4);
     const before = await counter();
     getFake().delayMs = 400;
     process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "1000";
@@ -592,9 +813,9 @@ describe("[regression] expiry provider-time budget", () => {
     expect(elapsed).toBeLessThan(1000 + 500);
   });
 
-  it("caps each provider call's timeout at the remaining budget", async () => {
-    const [orderId] = await expiredSucceededOrders(1);
-    getFake().delayMs = 3000; // far beyond the budget (helper default is 10 s)
+  it("caps each call's timeout at the remaining budget", async () => {
+    const [orderId] = await expiredPaidOrders(1);
+    getFake().delayMs = 3000; // far beyond the budget (the default limit is 10 s)
     process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "600";
 
     const t0 = Date.now();
@@ -603,35 +824,43 @@ describe("[regression] expiry provider-time budget", () => {
 
     expect(elapsed).toBeLessThan(1500); // aborted near 600 ms
     expect(await statusOf(orderId)).toBe("pending");
-    expect(await inIndex(orderId)).toBe(true); // transient: kept for later
+    expect(await inIndex(orderId)).toBe(true); // kept for later
+  });
+
+  it("the account check of a server that has just started stays inside the budget too", async () => {
+    const [orderId] = await expiredPaidOrders(1);
+    forgetInstallation();
+    getFake().delayMs = 3000;
+    process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "600";
+
+    const t0 = Date.now();
+    await runExpiryPass();
+    const elapsed = Date.now() - t0;
+
+    expect(await statusOf(orderId)).toBe("pending");
+    expect(await inIndex(orderId)).toBe(true);
+    expect(elapsed).toBeLessThan(1500);
   });
 
   it("the several expiry passes of ONE request share one budget", async () => {
-    const ids = await expiredSucceededOrders(4);
+    const ids = await expiredPaidOrders(4);
     getFake().delayMs = 400;
     process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "1000";
-    const guest = await newGuest(); // no provider calls
+    const guest = await newGuest(); // no calls to Stripe
     const reads0 = paymentReads();
 
     // Order creation runs an expiry pass in the availability pre-check AND
-    // another inside reserveAndCreateOrder. Without a shared budget each
-    // pass would spend a full budget (4 reads); shared, they make 2 in total.
+    // another inside the reservation. Without a shared budget each pass would
+    // spend a full budget (4 reads); shared, they make 2 in total. The booking
+    // itself only creates a payment and reads none.
     const res = await createOrderRoute(orderRequest(guest));
     expect(res.status).toBe(200);
-    // Phase 1B.5: the booking itself also retrieves its OWN new payment id
-    // once before creating it; that read is not expiry work, so only reads of
-    // other payments count here.
-    const booked = (await r.get<Order>(`order:${(await res.json()).orderId}`))!;
-    const ownReads = getFake().calls.filter(
-      (c) => c.method === "GET" && c.path === `/payments/${booked.paymentRequestId}`
-    ).length;
-    expect(ownReads).toBe(1);
-    expect(paymentReads() - reads0 - ownReads).toBe(2);
+    expect(paymentReads() - reads0).toBe(2);
 
     // A later window (a later request) picks up the remaining holds.
     resetExpiryBudgetWindow();
     await runExpiryPass();
-    expect(paymentReads() - reads0 - ownReads).toBe(4);
+    expect(paymentReads() - reads0).toBe(4);
     for (const id of ids) expect(await statusOf(id)).toBe("succeeded");
   });
 
@@ -639,7 +868,7 @@ describe("[regression] expiry provider-time budget", () => {
     const slow = await createOrder();
     const fast = await createOrder();
     getFake().getDelayMsFor.set(slow.paymentId, 2000); // every read of it times out
-    getFake().getPayment(fast.paymentId)!.status = "succeeded";
+    getFake().pay(fast.paymentId);
     await expireHold(slow.orderId, 120_000); // older: selected first
     await expireHold(fast.orderId, 60_000);
     process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "600";
@@ -655,4 +884,51 @@ describe("[regression] expiry provider-time budget", () => {
     expect(await statusOf(slow.orderId)).toBe("pending");
     expect(await inIndex(slow.orderId)).toBe(true);
   });
+
+  it("a Postgres that never answers frees nothing, and the wait does not grow with every hold", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 8; i++) ids.push(await seedStrandedOrder());
+    const before = await counter();
+
+    // Passes everything on to Postgres until the installation is confirmed,
+    // then drops the connections and never answers a new one.
+    let answering = true;
+    const sockets = new Set<Socket>();
+    const proxy = createServer((client) => {
+      sockets.add(client.on("error", () => {}));
+      if (!answering) return;
+      const target = new URL(TEST_DATABASE_URL);
+      const upstream = connect(Number(target.port), target.hostname);
+      sockets.add(upstream.on("error", () => {}));
+      client.pipe(upstream).pipe(client);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    await closeDb();
+    const url = new URL(TEST_DATABASE_URL);
+    url.port = String((proxy.address() as AddressInfo).port);
+    process.env.DATABASE_URL = url.toString();
+    let elapsed: number;
+    try {
+      expect(await installationMatches()).toBe(true);
+      answering = false;
+      sockets.forEach((socket) => socket.destroy());
+      const t0 = Date.now();
+      await runExpiryPass();
+      elapsed = Date.now() - t0;
+    } finally {
+      sockets.forEach((socket) => socket.destroy());
+      await new Promise((resolve) => proxy.close(resolve));
+      await closeDb();
+      process.env.DATABASE_URL = TEST_DATABASE_URL;
+    }
+
+    for (const id of ids) {
+      expect(await statusOf(id)).toBe("pending");
+      expect(await inIndex(id)).toBe(true);
+    }
+    expect(await counter()).toBe(before); // nothing freed on a guess
+    // The time budget covers Stripe only. Here lib/db.ts is the limit: 5 s to
+    // connect, twice, then the rest fail at once. One wait per hold would be 40 s.
+    expect(elapsed).toBeLessThan(20_000);
+  }, 60_000);
 });
