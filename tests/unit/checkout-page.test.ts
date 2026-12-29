@@ -197,6 +197,16 @@ describe("checkout page: the hold", () => {
 });
 
 describe("checkout page: when paying isn't possible", () => {
+  it("doesn't claim held tickets when the booking service never answered", async () => {
+    bookingAnswer = { status: 503, body: { code: "payments_unavailable" } };
+    await openCheckout();
+    await settle(15_000);
+    expect(text()).toContain("We can't reach the booking service");
+    expect(text()).toContain("We don't know yet whether any tickets are reserved for you.");
+    expect(text()).not.toContain("Your tickets stay reserved");
+    expect(text()).toContain("TRY AGAIN");
+  });
+
   it("offers a new booking when payment setup was given up, and never retries it", async () => {
     bookingAnswer = {
       status: 409,

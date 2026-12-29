@@ -5,7 +5,7 @@ import { refuseLiveKeys } from "./lib/live-keys";
 refuseLiveKeys();
 
 const nextConfig: NextConfig = {
-  // Don't let `next dev` write agent instruction files into the repo.
+  // Don't let `next dev` write files of its own into the repo.
   agentRules: false,
 };
 

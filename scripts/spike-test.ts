@@ -3,8 +3,8 @@
 // (lib/store.ts) prevents overselling under real concurrency. This is
 // the same test that was originally run by hand in a terminal during
 // the move to Redis (15 curl requests backgrounded against 10 VIP
-// tickets), formalized here so it's repeatable. See the README's
-// "Spike test" section for how to run this and what the output means.
+// tickets), formalized here so it's repeatable. It
+// refuses any target that is not on this machine.
 //
 // Requires the dev server running (npm run dev) in another terminal.
 //

@@ -29,7 +29,12 @@ cp "$WORK/tests/browser/checkout-harness/next.config.harness.ts" "$WORK/next.con
 cd "$WORK"
 npx tsx tests/browser/checkout-harness/fake-provider.ts &
 FAKE_PID=$!
-trap 'kill $FAKE_PID 2>/dev/null || true' EXIT
+cleanup() {
+  kill "$FAKE_PID" 2>/dev/null || true
+  # Only the copy this script made itself, never a folder you named.
+  if [ -z "${HARNESS_DIR:-}" ]; then rm -rf "$WORK"; fi
+}
+trap cleanup EXIT
 
 env -i PATH="$PATH" HOME="$HOME" \
   UPSTASH_REDIS_REST_URL=http://127.0.0.1:38079 \
