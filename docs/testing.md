@@ -27,7 +27,8 @@ not committed.
 of containers with ports of their own, spreads the integration files over them,
 runs the sets side by side, and removes them again. At the end it checks that
 every test file on disk really ran. `CONTICX_TEST_SETS` changes the number of
-sets.
+sets. Only one such run fits on a machine at a time: a second one says so and
+stops. The random tests print their seeds.
 
 To run single files, stop the harness first (it uses the same ports), start the
 containers once and name the files:

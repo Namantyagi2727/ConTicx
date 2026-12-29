@@ -13,6 +13,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { testPorts } from "../tests/setup/constants";
@@ -38,6 +39,22 @@ interface Result {
   code: number;
   output: string;
 }
+
+// Test runs on this machine share ports, whichever folder they start from. A
+// run holds this port as long as it lives, so nothing is left behind if it dies.
+function onlyRun(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const lock = createServer();
+    lock.once("error", () => resolve(false));
+    lock.listen(port, "127.0.0.1", () => {
+      lock.unref();
+      resolve(true);
+    });
+  });
+}
+
+const LOCK_ALL_SETS = 38070;
+const LOCK_SET_0 = 38069;
 
 const children = new Set<ReturnType<typeof spawn>>();
 
@@ -115,6 +132,10 @@ async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const integrationOnly = args[0] === "--integration";
   const filters = integrationOnly ? args.slice(1) : args;
+  if (!(await onlyRun(filters.length > 0 ? LOCK_SET_0 : LOCK_ALL_SETS))) {
+    console.error("Another test run is already going on this machine; start again when it has finished.");
+    return 3;
+  }
   if (filters.length > 0) {
     const scope = integrationOnly ? ["--project", "integration"] : [];
     const child = spawn(process.execPath, ["node_modules/vitest/vitest.mjs", "run", ...scope, ...filters], {
