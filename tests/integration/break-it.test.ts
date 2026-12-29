@@ -110,7 +110,11 @@ async function truthOf(runId: string): Promise<Truth> {
                where e.order_id = o.order_id group by l.account) x) as accounts, o.stripe_payment_id
       from conticx.payment_order o join conticx.order_statement s using (order_id)
      where o.event_id = ${`break-it-${runId}`}`;
-  const order = row ? await redis.get<Order>(`order:${row.order_id}`) : null;
+  // Looked up in Redis itself: the order exists there, and holds seats, a
+  // moment before Postgres has a row for it.
+  const keys = await redis.keys("order:*");
+  const orders = keys.length > 0 ? await redis.mget<(Order | null)[]>(...keys) : [];
+  const order = orders.find((o) => o?.eventId === `break-it-${runId}`) ?? null;
   const seats = await redis.get<number>(`inventory:break-it-${runId}:GA`);
   const booked = await adminDb()`select stripe_txn_id, kind from conticx.entry where order_id = ${row?.order_id ?? null}::uuid order by id`;
   const refunds = getFake().allRefunds().filter((x) => x.payment_intent === row?.stripe_payment_id);
@@ -364,6 +368,8 @@ describe("each scenario", () => {
 });
 
 describe("the texts stay true when something goes wrong", () => {
+  const seatsAreHeld = () => outside(async () => (await makeTestRedis().zcard("pending_holds")) > 0);
+
   // Online, Stripe sends its message to us as well, and it can be faster.
   it.each(IDS)("%s: Stripe's own message arrives first", async (id) => {
     const seen = new Witness();
@@ -446,6 +452,23 @@ describe("the texts stay true when something goes wrong", () => {
     getFake().createRefusal = { status: 400, code: "parameter_invalid" };
     const { body } = await start(await newGuest(), "cut_after_paying");
     expect(body.status).toBe("failed");
+    expect(await lies(body, seen)).toEqual([]);
+  });
+
+  it("the seats are held, but the answer to that gets lost", async () => {
+    const seen = new Witness();
+    seen.install();
+    let lost = false;
+    wrapFetch(async (_url, body, _method, go) => {
+      const res = await go();
+      if (lost || !body.includes("bad_attempt_key") || !(await seatsAreHeld())) return res;
+      lost = true;
+      return Response.json({ error: "test" }, { status: 500 });
+    });
+    const { body } = await start(await newGuest(), "cut_after_paying");
+    expect(lost).toBe(true);
+    expect(body.status).toBe("failed");
+    expect(body.steps.at(-1).after).toMatchObject({ orderStatus: "pending", seatsLeft: 9 });
     expect(await lies(body, seen)).toEqual([]);
   });
 

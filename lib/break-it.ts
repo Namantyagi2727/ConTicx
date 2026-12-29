@@ -26,6 +26,7 @@ import { redis } from "./redis";
 import { rk } from "./redis-keys";
 import { refundTickets, type RefundOutcome } from "./refunds";
 import {
+  peekBookingAttempt,
   peekOrder,
   readSeatCounter,
   reconcilePaymentById,
@@ -306,7 +307,16 @@ class Run {
     await this.save().catch(() => {});
   }
 
+  // The answer to holding the seats can get lost while the seats are held. The
+  // attempt is saved in the same step as the order, so it leads there.
+  private async findOrder(): Promise<void> {
+    const orderId = await peekBookingAttempt(this.buyer, this.attemptId);
+    this.order = (orderId ? await peekOrder(orderId) : undefined) ?? null;
+    if (this.order) this.saved.orderId = this.order.id;
+  }
+
   private async readBooks(): Promise<void> {
+    if (!this.order) await this.findOrder();
     if (!this.order) return;
     const [entries, statement] = await Promise.all([
       entriesOfOrder(this.order.id),
