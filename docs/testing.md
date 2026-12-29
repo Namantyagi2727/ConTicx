@@ -2,7 +2,8 @@
 
 ## What you need
 
-- Node 24, pinned in [`.nvmrc`](../.nvmrc). Local runs and CI use it.
+- Node 24, pinned in [`.nvmrc`](../.nvmrc). CI uses it. Node 23 works with
+  warnings from npm.
   `package.json` declares no `engines.node` on purpose, so this does not choose
   the hosting runtime.
 - Docker, for the integration tests.
@@ -28,7 +29,8 @@ runs the sets side by side, and removes them again. At the end it checks that
 every test file on disk really ran. `CONTICX_TEST_SETS` changes the number of
 sets.
 
-To run single files, start the containers once and name the files:
+To run single files, stop the harness first (it uses the same ports), start the
+containers once and name the files:
 
 ```bash
 docker compose -f docker-compose.test.yml up -d --wait
@@ -95,7 +97,7 @@ build.
 
 ## What the tests cover
 
-885 tests in 45 files (192 unit, 693 integration). They check raw Redis and
+886 tests in 45 files (193 unit, 693 integration). They check raw Redis and
 Postgres data and the requests the stand-in received, not only HTTP answers.
 
 `npm run test:stripe` is separate: 11 checks of what the app relies on, against

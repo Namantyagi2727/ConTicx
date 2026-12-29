@@ -19,7 +19,7 @@ the books still match Stripe.
 | The connection breaks after paying | The payment | The server isn't stopped: we skip what follows paying, then recover |
 | Two refunds at once | The payment, both requests, the refund | Nothing |
 
-![Part of a break-it run: the steps, and the entries each one adds](docs/screenshots/break-it-desktop.jpg)
+![The end of a break-it run: the last two steps, every entry, and a total of zero](docs/screenshots/break-it-desktop.jpg)
 
 *Taken with the local stand-in for Stripe.*
 
@@ -34,6 +34,9 @@ tests/browser/checkout-harness/run.sh
 Then open <http://127.0.0.1:3000/break-it>. This harness uses a **stand-in for
 Stripe**, so nothing in it is real Stripe. For real test-mode payments, use
 [your own sandbox](#run-against-your-own-stripe-sandbox).
+
+Stop it with Ctrl+C, and the containers with
+`docker compose -f docker-compose.test.yml down`.
 
 The harness runs a copy of the current commit, never reads `.env.local`, and
 empties the test databases when it starts. Checkout there has a labelled stub
@@ -165,9 +168,9 @@ tickets stay returned and a person decides.
 ## The daily check
 
 It first finishes work that stopped halfway. Then it compares every Stripe
-balance movement since the last finished check, up to 15 minutes ago, with the
-books, reads every order, and counts the seats. It saves a report and **repairs no difference**
-([how to run it](docs/operations.md#the-daily-check)).
+balance movement since the last finished check with the books, except those of
+the last 15 minutes, reads every order, and counts the seats. It saves a report
+and **repairs no difference** ([how to run it](docs/operations.md#the-daily-check)).
 
 On a deployment with `CRON_SECRET` set, `vercel.json` runs it once a day.
 **This version is not deployed, and locally nothing runs by itself.**
@@ -226,7 +229,9 @@ npm run dev
 ```
 
 For the local containers, set `UPSTASH_REDIS_REST_URL=http://127.0.0.1:38079`
-and `UPSTASH_REDIS_REST_TOKEN=conticx_test_token`.
+and `UPSTASH_REDIS_REST_TOKEN=conticx_test_token`. Then open exactly the address
+in `APP_ORIGIN`, <http://localhost:3000>. With any other one, `127.0.0.1`
+included, the pages show but booking is refused.
 
 | Variable | Purpose |
 | --- | --- |
@@ -267,7 +272,7 @@ npm run build
 npm run test:stripe        # 11 checks against real test mode: use another sandbox
 ```
 
-885 tests in 45 files (192 unit, 693 integration), saved in
+886 tests in 45 files (193 unit, 693 integration), saved in
 [`docs/results.md`](docs/results.md).
 They check stored data and the requests made to a stand-in for Stripe. What they
 cover and don't prove is in [`docs/testing.md`](docs/testing.md).
@@ -305,9 +310,9 @@ written. There is no tracing or external monitoring.
 
 ## Releases and hosting
 
-Tagged releases **v0.1.0**, **v0.1.1** and **v0.2.0** are on
+Tagged releases **v0.1.0** and **v0.1.1** are on
 [GitHub](https://github.com/Namantyagi2727/ConTicx/releases). The hosted demo
-runs one of those, not this code. Automatic Vercel Git deployments are disabled
+runs an earlier version, not this code. Automatic Vercel Git deployments are disabled
 in [`vercel.json`](vercel.json), so merging does not change it.
 
 ## Documentation

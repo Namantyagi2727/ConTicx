@@ -82,14 +82,19 @@ npm run check:books -- --all             # everything since the beginning
 npm run check:books -- --book pi_...     # book what is missing for one payment
 ```
 
+To try it on the harness, use the values in
+[`run.sh`](../tests/browser/checkout-harness/run.sh), `STRIPE_API_BASE`
+included. Without it the command would ask the real Stripe. Payments of the last
+15 minutes don't count yet.
+
 Exit code: `0` clean, `1` differences, `2` unfinished or not set up. `--book`
 ends with `0` if the money is in the books now, otherwise `1`. It never changes
 an existing entry. Use it only for this deployment's payments: another one's
 would be booked as money owed to a buyer.
 
 It first settles expired holds, unsettled payments and stalled refunds. Then it
-compares movements up to 15 minutes old, starting a day before the last finished
-check. It goes further back if that check still had an older difference, or if
+compares every movement older than 15 minutes, starting a day before the end of
+the last finished check. It goes further back if that check still had an older difference, or if
 something older was written into the books since, such as a correction. Orders
 and seats are always all read. What doesn't fit is looked at again after a
 pause, so a booking in progress isn't a difference. **It never repairs one.**

@@ -10,7 +10,7 @@ if you can: the payments are then real test-mode payments. Set `APP_ORIGIN` and
 
 Otherwise use the checkout harness (see the
 [README](../README.md#the-break-it-page)) and **say that Stripe is a stand-in**.
-The page's own wording still says Stripe's test mode.
+The page says so too, in its first lines.
 
 Use a private window. A visitor gets 5 runs an hour, so don't rehearse in the
 window you record.
