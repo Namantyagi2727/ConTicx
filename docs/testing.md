@@ -98,7 +98,7 @@ build.
 
 ## What the tests cover
 
-886 tests in 45 files (193 unit, 693 integration). They check raw Redis and
+889 tests in 45 files (193 unit, 696 integration). They check raw Redis and
 Postgres data and the requests the stand-in received, not only HTTP answers.
 
 `npm run test:stripe` is separate: 11 checks of what the app relies on, against

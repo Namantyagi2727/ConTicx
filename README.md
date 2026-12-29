@@ -272,7 +272,7 @@ npm run build
 npm run test:stripe        # 11 checks against real test mode: use another sandbox
 ```
 
-886 tests in 45 files (193 unit, 693 integration), saved in
+889 tests in 45 files (193 unit, 696 integration), saved in
 [`docs/results.md`](docs/results.md).
 They check stored data and the requests made to a stand-in for Stripe. What they
 cover and don't prove is in [`docs/testing.md`](docs/testing.md).
