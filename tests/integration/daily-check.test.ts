@@ -858,6 +858,9 @@ describe("orders that move while the check runs", () => {
   });
 
   it("give no false alarm: twelve booked, paid and returned during six checks", async () => {
+    // The app's own pause. It ends as soon as an order has settled, so this
+    // waits for the orders and not for a time, however busy the machine is.
+    vi.stubEnv("DAILY_CHECK_PAUSE_MS", "");
     let moving = true;
     const work = Promise.all(
       Array.from({ length: 3 }, async () => {
@@ -877,7 +880,8 @@ describe("orders that move while the check runs", () => {
     }
     await work;
     await expectClean(await check());
-  });
+    vi.unstubAllEnvs();
+  }, 90_000);
 
   it("a seat booked between counting the orders and reading the counter", async () => {
     await paidOrder(1);

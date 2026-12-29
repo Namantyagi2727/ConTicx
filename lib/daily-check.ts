@@ -275,20 +275,22 @@ async function checkOrdersAndSeats(): Promise<{ orders: number; findings: Findin
   }
 
   const findings: Finding[] = [];
-  if (suspects.size > 0) {
-    // They may be moving just now. Only what is still wrong later counts.
-    await sleep(pauseMs());
+  // They may be moving just now. Look again, at growing intervals, until the
+  // pause is over. Only what was wrong every single time counts.
+  const end = Date.now() + pauseMs();
+  for (let wait = 100; suspects.size > 0 && Date.now() < end; wait *= 2) {
+    await sleep(Math.min(wait, end - Date.now()));
     for (const [orderId, before] of suspects) {
-      const again = await readOrderStatement(orderId);
-      for (const problem of again?.problems ?? []) {
-        if (!before.includes(problem)) continue;
-        findings.push({
-          kind: "order_problem",
-          isDifference: true,
-          orderId,
-          detail: { problem, event: again?.eventId ?? null },
-        });
-      }
+      const now = (await readOrderStatement(orderId))?.problems ?? [];
+      const still = before.filter((problem) => (now as string[]).includes(problem));
+      if (still.length > 0) suspects.set(orderId, still);
+      else suspects.delete(orderId);
+    }
+  }
+  for (const [orderId, problems] of suspects) {
+    const event = (await readOrderStatement(orderId))?.eventId ?? null;
+    for (const problem of problems) {
+      findings.push({ kind: "order_problem", isDifference: true, orderId, detail: { problem, event } });
     }
   }
   findings.push(...(await seatFindings()));

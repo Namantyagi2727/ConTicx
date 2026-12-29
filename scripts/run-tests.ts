@@ -105,6 +105,8 @@ async function vitest(name: string, project: string, files: string[], out: strin
     `${ok ? "passed" : "FAILED"}  ${name}: ${report?.numPassedTests ?? 0} of ${report?.numTotalTests ?? "?"} tests, ` +
       `${report?.testResults.length ?? 0} files, ${took} s`
   );
+  // The random tests print their seeds, so any run can be repeated.
+  for (const [seed] of result.output.matchAll(/^.*\bseed \d+.*$/gm)) if (ok) console.log(`        ${seed.trim()}`);
   if (!ok) console.log(result.output);
   return { ok, report };
 }
