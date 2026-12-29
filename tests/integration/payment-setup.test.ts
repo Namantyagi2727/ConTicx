@@ -6,12 +6,19 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { POST as createOrder } from "@/app/api/orders/route";
 import { POST as webhook } from "@/app/api/webhooks/stripe/route";
-import { nextPaymentTry, readPaymentOrder } from "@/lib/payment-orders";
-import { getReconciliationFlag, getRemainingInventory, InventoryStateError, peekOrder } from "@/lib/store";
+import { nextPaymentTry, openPaymentOrder, readPaymentOrder } from "@/lib/payment-orders";
+import {
+  getReconciliationFlag,
+  getRemainingInventory,
+  InventoryStateError,
+  peekOrder,
+  reserveAndCreateOrder,
+} from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { emptyTestDatabase } from "../helpers/database";
 import { waitFor } from "../helpers/faults";
 import { createOwnedOrder, newGuest, orderRequest } from "../helpers/guest";
+import { makeOrder } from "../helpers/orders";
 import { flushTestRedis, makeTestRedis } from "../helpers/redis";
 import { signedEvent } from "../helpers/webhook";
 import { getFake } from "../setup/integration";
@@ -210,6 +217,53 @@ describe("money for an order that can't take it", () => {
 });
 
 describe("Redis lost its data", () => {
+  // One buyer finds no seat counter. Before they can ask Postgres whether the
+  // show is new, another one starts the counter and writes their order. (The
+  // Redis client asks for its answers in base64, hence the second spelling.)
+  async function whileAnotherBuysFirst<T>(act: () => Promise<T>): Promise<T> {
+    const real = globalThis.fetch;
+    let overtaken = false;
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      const res = await real(input, init);
+      if (!overtaken && /UNSEEDED|VU5TRUVERUQ/.test(await res.clone().text())) {
+        overtaken = true;
+        const first = makeOrder();
+        expect(await reserveAndCreateOrder(first, 10)).toBe("created");
+        expect(await openPaymentOrder(first)).toBe("open");
+      }
+      return res;
+    }) as typeof fetch;
+    try {
+      return await act();
+    } finally {
+      globalThis.fetch = real;
+      expect(overtaken).toBe(true);
+    }
+  }
+
+  it("is not what a new show looks like when two first buyers come at once", async () => {
+    expect(await whileAnotherBuysFirst(() => reserveAndCreateOrder(makeOrder(), 10))).toBe("created");
+    expect(await seatsLeft()).toBe(8);
+    await flushTestRedis();
+    await emptyTestDatabase();
+    expect(await whileAnotherBuysFirst(() => getRemainingInventory("midnight-parade", "VIP", 10))).toBe(9);
+  });
+
+  it("turns nobody away: twenty first buyers of a new show, twenty times", async () => {
+    for (let round = 0; round < 20; round++) {
+      await Promise.all([flushTestRedis(), emptyTestDatabase()]);
+      const results = await Promise.all(
+        Array.from({ length: 20 }, async () => {
+          const order = makeOrder();
+          const result = await reserveAndCreateOrder(order, 1000);
+          if (result === "created") await openPaymentOrder(order);
+          return result;
+        })
+      );
+      expect(new Set(results)).toEqual(new Set(["created"]));
+    }
+  });
+
   it("stops booking instead of selling every seat again", async () => {
     await createOwnedOrder();
     await flushTestRedis();

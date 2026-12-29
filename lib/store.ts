@@ -679,7 +679,12 @@ async function evalWithSeedCheck(
 ): Promise<unknown[]> {
   const first = await evalScript(script, keys, [...args, "0"]);
   if (resultCode(first) !== "UNSEEDED") return first;
-  if (await tierHasOrders(eventId, tierName)) return ["LOST"];
+  if (await tierHasOrders(eventId, tierName)) {
+    // Either the counter was lost, or another first buyer started it and wrote
+    // their row between our two questions. Redis knows by now.
+    const again = await evalScript(script, keys, [...args, "0"]);
+    return resultCode(again) === "UNSEEDED" ? ["LOST"] : again;
+  }
   return evalScript(script, keys, [...args, "1"]);
 }
 
