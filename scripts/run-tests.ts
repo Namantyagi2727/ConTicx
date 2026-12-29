@@ -154,7 +154,9 @@ async function main(): Promise<number> {
   const groups = spread(files, wanted);
   const sets = groups.map((_, i) => containers(i + 1));
   const out = await mkdtemp(join(tmpdir(), "conticx-tests-"));
-  const stopAll = () => Promise.all(sets.map((s) => s.stop()));
+  // Once, whoever asks first: the normal end or Ctrl+C. Both wait for it.
+  let stopped: Promise<unknown> | null = null;
+  const stopAll = () => (stopped ??= Promise.all(sets.map((s) => s.stop())));
   let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
@@ -192,7 +194,7 @@ async function main(): Promise<number> {
     );
     return ok ? 0 : 1;
   } finally {
-    if (!stopping) await stopAll();
+    await stopAll();
     await rm(out, { recursive: true, force: true });
   }
 }
