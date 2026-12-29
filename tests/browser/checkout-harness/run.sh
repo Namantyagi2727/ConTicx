@@ -35,6 +35,8 @@ cleanup() {
   if [ -z "${HARNESS_DIR:-}" ]; then rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
+# Ctrl+C or a stop signal must go through the cleanup too.
+trap 'exit 130' INT TERM
 
 env -i PATH="$PATH" HOME="$HOME" \
   UPSTASH_REDIS_REST_URL=http://127.0.0.1:38079 \
