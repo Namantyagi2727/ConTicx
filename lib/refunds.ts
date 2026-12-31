@@ -118,8 +118,8 @@ export async function pursueRefund(request: RefundRequest, isNew = false): Promi
 }
 
 // Continues requests that stopped halfway, and frees seats of returned tickets
-// that Redis doesn't know about yet. For the daily run, which comes
-// with the daily check; until then nothing calls it on a schedule.
+// that Redis doesn't know about yet. The daily check calls it before it
+// compares anything.
 export async function finishOpenRefunds(
   limit = 50,
   deadline = Infinity

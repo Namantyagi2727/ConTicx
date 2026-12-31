@@ -1,10 +1,10 @@
 # Saved results
 
 The numbers in the README and where they come from. Run on 2026-12-28 on a Mac
-(Node 23, Docker), code at commit `ac19aa4`. Everything ran against the
-stand-in for Stripe, except the 11 checks against Stripe's real test mode
-(`npm run test:stripe`): 11 of 11 passed on 2026-12-31, run by hand. They are
-not part of CI.
+(Node 23, Docker), with that day's version: ledger, refunds, daily check and
+break-it page. Everything ran against the stand-in for Stripe, except the 11
+checks against Stripe's real test mode (`npm run test:stripe`): 11 of 11 passed
+on 2026-12-31, run by hand. They are not part of CI.
 
 ## Tests
 
@@ -32,8 +32,8 @@ that evening, one after another, all 889 of 889:
 | 4, six cores kept busy | 25 to 45 | 243312539 | 686790332 |
 | 5, six cores kept busy | 25 to 45 | 389842395 | 668173732 |
 
-Runs 4 and 5 used the final code. Between runs 3 and 4 only tests and the test
-runner changed. To repeat one:
+Runs 4 and 5 used that day's last code. Between runs 3 and 4 only tests and the
+test runner changed. To repeat one:
 `CHAOS_SEED=859899854 npm test -- random-crashes`.
 
 With all twelve cores kept busy, one complete run passed and two failed. At a

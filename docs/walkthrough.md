@@ -17,7 +17,7 @@ window you record.
 
 ## Script
 
-1. **Open `/break-it` (15 s).** Read the headline. "Test mode, no real money."
+1. **Open `/break-it` (15 s).** Read the headline and "No real money moves."
    Point at *Real* and *Simulated* on the cards.
 2. **Pay twice (30 s).** Press **Run it**. Both bookings give one order, and the
    books get one sale: $40.00 ticket plus $4.00 fee. Show the entry and Stripe's

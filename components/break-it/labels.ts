@@ -51,6 +51,8 @@ const PROBLEM: Record<string, string> = {
   refund_failed_later: "A refund failed after its ticket was returned",
   refund_open_long: "A refund has been open for too long",
   owed_to_buyer: "We hold money that belongs to the buyer",
+  stores_differ: "Our two databases, Redis and Postgres, disagree about this order",
+  held_too_long: "The order is still unpaid long after its hold ran out, and its seats are still taken",
 };
 
 export const problemText = (name: string) => (PROBLEM[name] ? `${PROBLEM[name]} (${name})` : name);
