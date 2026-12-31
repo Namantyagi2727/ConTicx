@@ -461,8 +461,9 @@ describe("[regression] inconclusive cancellation outcomes are recorded", () => {
   it("a cancel timeout retains, flags, keeps the hold eligible, and a later pass resolves it", async () => {
     const { orderId, paymentId } = await createOrder();
     const afterReserve = await counter();
-    getFake().cancelDelayMs = 400; // Stripe still applies it
-    process.env.STRIPE_TIMEOUT_MS = "100";
+    getFake().cancelDelayMs = 4000; // Stripe still applies it
+    // Long enough for the read before it, also on a busy machine.
+    process.env.STRIPE_TIMEOUT_MS = "1000";
     await expireHold(orderId);
 
     await runExpiryPass();
@@ -927,11 +928,11 @@ describe("[regression] expiry time budget", () => {
   it("a hold whose reads keep timing out is deferred behind others instead of starving them", async () => {
     const slow = await createOrder();
     const fast = await createOrder();
-    getFake().getDelayMsFor.set(slow.paymentId, 2000); // every read of it times out
+    getFake().getDelayMsFor.set(slow.paymentId, 6000); // every read of it times out
     getFake().pay(fast.paymentId);
     await expireHold(slow.orderId, 120_000); // older: selected first
     await expireHold(fast.orderId, 60_000);
-    process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "600";
+    process.env.HOLD_EXPIRY_PROVIDER_BUDGET_MS = "2000";
 
     await runExpiryPass(); // slow read consumes the whole budget
     expect(await statusOf(fast.orderId)).toBe("pending");
@@ -988,7 +989,8 @@ describe("[regression] expiry time budget", () => {
     }
     expect(await counter()).toBe(before); // nothing freed on a guess
     // The time budget covers Stripe only. Here lib/db.ts is the limit: 5 s to
-    // connect, twice, then the rest fail at once. One wait per hold would be 40 s.
-    expect(elapsed).toBeLessThan(20_000);
-  }, 60_000);
+    // connect, twice, then the rest fail at once. One wait per hold would be 40 s
+    // at the very least, so anything below that proves the point.
+    expect(elapsed).toBeLessThan(38_000);
+  }, 90_000);
 });

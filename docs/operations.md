@@ -35,6 +35,11 @@ Don't set `STRIPE_API_BASE` or give the app `DATABASE_ADMIN_URL`.
 The first new booking ties the database to one Redis namespace and one Stripe
 account. A server with a different pair takes no new bookings.
 
+**One Stripe sandbox per database.** The daily check reads every movement in the
+sandbox. Anything else made there shows up as `missing_in_books`, also the
+payments of `npm run test:stripe`. Run those checks with the keys of another
+sandbox.
+
 ## Webhook
 
 In the Stripe dashboard (test mode), add an endpoint at
@@ -63,12 +68,84 @@ select e.id, e.kind, e.stripe_txn_id, e.stripe_payment_id, e.corrects,
 In the lines, money into an account is positive, so a sale shows as negative on
 `sales`. The view turns `paid_cents` and `owed_cents` positive.
 
+## The daily check
+
+Run it by hand with the deployment's settings in the environment (it reads no
+`.env` file):
+
+```bash
+STRIPE_SECRET_KEY=... NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=... DATABASE_URL=... \
+UPSTASH_REDIS_REST_URL=... UPSTASH_REDIS_REST_TOKEN=... \
+CONTICX_REDIS_PREFIX=<namespace, if used> \
+npm run check:books                      # since the last finished check
+npm run check:books -- --all             # everything since the beginning
+npm run check:books -- --book pi_...     # book what is missing for one payment
+```
+
+To try it on the harness, use the values in
+[`run.sh`](../tests/browser/checkout-harness/run.sh), `STRIPE_API_BASE`
+included. Without it the command would ask the real Stripe. Payments of the last
+15 minutes don't count yet.
+
+Exit code: `0` clean, `1` differences, `2` unfinished or not set up. `--book`
+ends with `0` if the money is in the books now, otherwise `1`. It never changes
+an existing entry. Use it only for this deployment's payments: another one's
+would be booked as money owed to a buyer.
+
+It first settles expired holds, unsettled payments and stalled refunds. Then it
+compares every movement older than 15 minutes, starting a day before the end of
+the last finished check. It goes further back if that check still had an older difference, or if
+something older was written into the books since, such as a correction. Orders
+and seats are always all read. What doesn't fit is looked at again after a
+pause, so a booking in progress isn't a difference. **It never repairs one.**
+
+**Schedule.** [`vercel.json`](../vercel.json) calls `/api/cron/daily-check`
+daily at 09:00 UTC. Set `CRON_SECRET` (at least 16 characters) on the
+deployment. Without it the route answers `503`. A wrong token gets `401`. An
+unfinished check answers `503`. Not tried on a deployment yet.
+
+**Read the last report:**
+
+```sql
+select r.id, r.finished_at, r.status, r.reason, r.movements, r.orders,
+       r.stripe_cents, r.booked_cents, r.not_booked_cents,
+       f.kind, f.is_difference, f.stripe_txn_id, f.order_id, f.detail
+  from conticx.check_run r
+  left join conticx.check_finding f on f.run_id = r.id
+ where r.id = (select max(id) from conticx.check_run)
+ order by f.id;
+```
+
+Reports are only ever added.
+
+| Finding | Meaning | What a person does |
+| --- | --- | --- |
+| `missing_in_books` | A payment or refund at Stripe has no entry | `--book` with `detail.payment`, if it is this deployment's |
+| `only_in_books` | An entry with no movement at Stripe. Serious | Check the sandbox and keys. If the entry is wrong, [correct it](#correct-a-wrong-entry) to zero |
+| `numbers_differ` | Amount, fee or time differ | [Correct](#correct-a-wrong-entry) the amount or fee. A wrong time can't be corrected |
+| `not_booked` | A payout, dispute or other kind. Not a difference | Nothing. It is counted in the total |
+| `order_problem` | One order doesn't fit, see `detail.problem` | See [Problem names](#problem-names) |
+| `seats_differ` | A show's seat counter isn't capacity minus held seats | Find the orders. A person decides |
+| `books_out_of_balance` | The ledger doesn't add up to zero | The database refuses this, so find out who changed it |
+
+`finished_entries` says how many entries the finishing work wrote just before
+the comparison. A sale that was booked once and is gone is never written again
+by the check: it shows as `missing_in_books`.
+
+**A new Stripe sandbox starts with an empty balance.** A full refund is a little
+more than its payment brought in, because Stripe keeps the fee, so it waits at
+Stripe until there is enough. Before showing the break-it page, buy a few
+tickets with the test card `4000 0000 0000 0077`, which fills the available
+balance at once, and don't return them.
+
+A report with status `unfinished` proves nothing. Fix what `reason` names (for
+example `stripe_unavailable`) and run it again.
+
 ## Problem names
 
 `readOrderStatement` in [`lib/order-statement.ts`](../lib/order-statement.ts)
-compares the books, the tickets and the seats in Redis. **No command or page
-prints these names yet.** Find them with the queries above and the order's
-status in Redis. "Look again" means a status check (the buyer opens the ticket
+compares the books, the tickets and the seats in Redis. The daily check
+reports them as `order_problem`. "Look again" means a status check (the buyer opens the ticket
 page) or a message from Stripe for that payment. A message already handled is
 skipped if Stripe sends it again.
 
@@ -82,6 +159,7 @@ skipped if Stripe sends it again.
 | `refund_failed_later` | Ticket returned, the money came back to us | See below |
 | `refund_open_long` | A request open for over an hour | See below |
 | `owed_to_buyer` | We hold money no order can take | See below |
+| `stores_differ` | Redis and Postgres disagree about an order's price, buyer, number of tickets or state | Postgres and Stripe are right about the money. Find out who changed Redis |
 | `held_too_long` | Unpaid an hour after its hold ran out, seats still taken | Check Stripe and Postgres answer, then the order's flag. `money_not_bookable` means it was paid but the books refuse it, for example in another currency |
 
 ## Correct a wrong entry
@@ -190,7 +268,7 @@ has to decide what was sold.
 
 ## Usage limits
 
-New guest sessions, new bookings, refund requests and status checks are
-limited. A refused request gets `429 rate_limited` with `Retry-After`. Retries
+New guest sessions, new bookings, refund requests, status checks and break-it
+runs are limited. A refused request gets `429 rate_limited` with `Retry-After`. Retries
 of an existing booking are not limited. Raise the overall cap with
 `CONTICX_DEMO_BOOKINGS_PER_HOUR`.

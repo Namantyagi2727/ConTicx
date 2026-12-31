@@ -11,6 +11,8 @@
 //                   working), per guest, per client address, and overall —
 //                   the overall hourly and daily caps are the demo's usage
 //                   bound, and they also bound sandbox provider calls.
+//   break-it runs   each is a real test payment: per guest, per client
+//                   address, overall per hour and per day.
 //   refunds         every request to return tickets, per guest, per client
 //                   address, and overall.
 //   status checks   the confirmation page's status refresh (each one reads
@@ -134,6 +136,39 @@ export function limitRefund(request: Request, ownerHash: string): Promise<LimitR
     { bucket: REFUND_BUCKETS[0], subject: ownerHash },
     { bucket: REFUND_BUCKETS[1], subject: clientKey(request) },
     { bucket: REFUND_BUCKETS[2], subject: "all" },
+  ]);
+}
+
+const BREAK_IT_BUCKETS: Bucket[] = [
+  { name: "break_it_guest", limit: 5, windowSeconds: 3600 },
+  { name: "break_it_client", limit: 10, windowSeconds: 3600 },
+  { name: "break_it_all", limit: 40, windowSeconds: 3600 },
+  { name: "break_it_all_day", limit: 150, windowSeconds: 86_400 },
+];
+
+// Every run makes a real test payment at Stripe and stays in the books.
+export function limitBreakIt(request: Request, ownerHash: string): Promise<LimitResult> {
+  return consume([
+    { bucket: BREAK_IT_BUCKETS[0], subject: ownerHash },
+    { bucket: BREAK_IT_BUCKETS[1], subject: clientKey(request) },
+    { bucket: BREAK_IT_BUCKETS[2], subject: "all" },
+    { bucket: BREAK_IT_BUCKETS[3], subject: "all" },
+  ]);
+}
+
+const BREAK_IT_READ_BUCKETS: Bucket[] = [
+  { name: "break_it_read_guest", limit: 150, windowSeconds: 60 },
+  { name: "break_it_read_client", limit: 1500, windowSeconds: 3600 },
+  { name: "break_it_read_all", limit: 10_000, windowSeconds: 3600 },
+];
+
+// Reading a run. The page asks about once a second while one is going, and
+// none of it reaches Stripe.
+export function limitBreakItRead(request: Request, ownerHash: string): Promise<LimitResult> {
+  return consume([
+    { bucket: BREAK_IT_READ_BUCKETS[0], subject: ownerHash },
+    { bucket: BREAK_IT_READ_BUCKETS[1], subject: clientKey(request) },
+    { bucket: BREAK_IT_READ_BUCKETS[2], subject: "all" },
   ]);
 }
 

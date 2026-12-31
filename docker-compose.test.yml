@@ -10,6 +10,8 @@
 #   Start:  docker compose -f docker-compose.test.yml up -d
 #   Stop:   docker compose -f docker-compose.test.yml down
 #
+# `npm test` starts and stops its own sets of these, with other ports.
+#
 # See docs/testing.md.
 
 services:
@@ -25,7 +27,7 @@ services:
     tmpfs:
       - /var/lib/postgresql/data
     ports:
-      - "127.0.0.1:38077:5432"
+      - "127.0.0.1:${CONTICX_TEST_POSTGRES_PORT:-38077}:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "conticx_owner", "-d", "conticx_test"]
       interval: 2s
@@ -37,7 +39,7 @@ services:
     image: redis@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
-      - "127.0.0.1:38078:6379"
+      - "127.0.0.1:${CONTICX_TEST_REDIS_PORT:-38078}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -55,4 +57,12 @@ services:
       SRH_TOKEN: conticx_test_token
       SRH_CONNECTION_STRING: "redis://redis:6379"
     ports:
-      - "127.0.0.1:38079:80"
+      - "127.0.0.1:${CONTICX_TEST_REDIS_REST_PORT:-38079}:80"
+
+# A small fixed range, because Docker's automatic ones run out on a machine
+# with many projects. Change it if your network already uses it.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${CONTICX_TEST_SUBNET:-10.213.77.0/28}

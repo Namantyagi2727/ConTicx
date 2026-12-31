@@ -321,6 +321,46 @@ describe("every problem it can name", () => {
     expect(await problems(orderId)).toEqual([]);
   });
 
+  it.each<[string, Partial<Order>]>([
+    ["price", { amountCents: 21999 }],
+    ["owner", { ownerHash: "0".repeat(64) }],
+    ["show", { eventId: "neon-nights" }],
+    ["tier", { tierName: "GA" }],
+    ["state: refunded, with tickets left", { status: "refunded" }],
+  ])("stores_differ: Redis has another %s than Postgres", async (_, change) => {
+    const { orderId } = await paidOrder(2);
+    const order = (await r.get<Order>(`order:${orderId}`))!;
+    await r.set(`order:${orderId}`, { ...order, ...change });
+    expect(await problems(orderId)).toEqual(["stores_differ"]);
+    await r.set(`order:${orderId}`, order);
+    expect(await problems(orderId)).toEqual([]);
+  });
+
+  it("stores_differ: another number of tickets, and not refunded although all are returned", async () => {
+    const { orderId, cookie } = await paidOrder(2);
+    const change = async (to: Partial<Order>) => r.set(`order:${orderId}`, { ...(await r.get<Order>(`order:${orderId}`))!, ...to });
+    await change({ quantity: 3 });
+    expect(await problems(orderId)).toEqual(["stores_differ"]);
+    await change({ quantity: 2 });
+    await refund(orderId, cookie, 2);
+    expect(await problems(orderId)).toEqual([]);
+    await change({ status: "succeeded" });
+    expect(await problems(orderId)).toEqual(["stores_differ"]);
+  });
+
+  it("stores_differ: also before it is paid", async () => {
+    const { orderId } = await createOwnedOrder();
+    await r.set(`order:${orderId}`, { ...(await r.get<Order>(`order:${orderId}`))!, amountCents: 1 });
+    expect(await problems(orderId)).toEqual(["stores_differ"]);
+  });
+
+  it("money_and_tickets_differ: a ticket is returned in both stores, but nobody asked for it", async () => {
+    const { orderId } = await paidOrder(2);
+    await adminDb()`update conticx.payment_order set returned_tickets = 1 where order_id = ${orderId}`;
+    await r.set(`order:${orderId}`, { ...(await r.get<Order>(`order:${orderId}`))!, ticketsReturned: 1 });
+    expect(await problems(orderId)).toEqual(["money_and_tickets_differ"]);
+  });
+
   it("refund_open_long: only after an hour, and only while it is open", async () => {
     const { orderId, paymentId, cookie } = await paidOrder(2);
     getFake().refundMode = "waiting";

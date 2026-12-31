@@ -33,7 +33,7 @@ export async function prepareTestDatabase(): Promise<void> {
 export async function emptyTestDatabase(): Promise<void> {
   await adminDb().begin(async (tx) => {
     await tx`set local session_replication_role = replica`;
-    await tx`truncate conticx.line, conticx.entry, conticx.refund_request, conticx.payment_order,
+    await tx`truncate conticx.check_finding, conticx.check_run, conticx.line, conticx.entry, conticx.refund_request, conticx.payment_order,
                       conticx.installation restart identity`;
   });
 }

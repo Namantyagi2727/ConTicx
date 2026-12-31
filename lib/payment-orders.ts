@@ -7,6 +7,7 @@ import type { Order } from "./types";
 
 export interface PaymentOrder {
   orderId: string;
+  eventId: string;
   amountCents: number;
   createTry: number;
   paymentId: string | null;
@@ -15,12 +16,13 @@ export interface PaymentOrder {
 
 export async function readPaymentOrder(orderId: string): Promise<PaymentOrder | null> {
   const rows = await db()`
-    select order_id, amount_cents::text as amount_cents, create_try, stripe_payment_id, close_reason
+    select order_id, event_id, amount_cents::text as amount_cents, create_try, stripe_payment_id, close_reason
       from conticx.payment_order where order_id = ${orderId}::uuid`;
   const row = rows[0];
   if (!row) return null;
   return {
     orderId: row.order_id,
+    eventId: row.event_id,
     amountCents: Number(row.amount_cents),
     createTry: row.create_try,
     paymentId: row.stripe_payment_id,

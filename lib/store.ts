@@ -29,6 +29,7 @@
 // transitionOrder / attachPaymentId below.
 
 import { redis } from "./redis";
+import { isPracticeEvent } from "./break-it-scenarios";
 import { errorKind, logEvent } from "./log";
 import {
   cancelPayment,
@@ -160,8 +161,10 @@ local total = tonumber(ARGV[2])
 local maxInv = tonumber(ARGV[3])
 -- Key namespace (lib/redis-keys.ts); '' when unset.
 local ns = ARGV[4] or ''
+-- Seconds after which Redis forgets this order and its tier; 0 is never.
+local ttl = tonumber(ARGV[5]) or 0
 -- '1' once the caller has checked that Postgres knows no order for this tier.
-local maySeed = ARGV[5] == '1'
+local maySeed = ARGV[6] == '1'
 
 if not orderJson or orderJson == '' then return {'ERR', 'bad_order'} end
 if not maxInv or maxInv < 1 then return {'ERR', 'bad_max'} end
@@ -320,6 +323,11 @@ redis.call('ZADD', ownerIndexKey, createdAt, orderId)
 redis.call('SET', attemptKey, cjson.encode({
   orderId = orderId, eventId = eventId, tierName = tierName, quantity = qty, createdAt = createdAt
 }))
+if ttl > 0 then
+  for _, key in ipairs({invKey, initKey, orderKey, ownerIndexKey, attemptKey}) do
+    redis.call('EXPIRE', key, ttl)
+  end
+end
 return {'OK', after}
 `;
 
@@ -397,7 +405,7 @@ end
 -- Writes only below this line; every key above was validated, so none of
 -- these can error midway and strand a partial write.
 order['status'] = toStatus
-redis.call('SET', orderKey, cjson.encode(order))
+redis.call('SET', orderKey, cjson.encode(order), 'KEEPTTL')
 redis.call('ZREM', holdsKey, orderId)
 if release then
   redis.call('INCRBY', invKey, qty)
@@ -464,7 +472,7 @@ end
 -- Writes only below this line; everything above was checked first.
 order['status'] = status
 order['ticketsReturned'] = target
-redis.call('SET', orderKey, cjson.encode(order))
+redis.call('SET', orderKey, cjson.encode(order), 'KEEPTTL')
 redis.call('ZREM', holdsKey, orderId)
 if free > 0 then redis.call('INCRBY', invKey, free) end
 return {'OK', status}
@@ -493,7 +501,7 @@ if existing == paymentId then return {'NOOP'} end
 if existing ~= nil and existing ~= cjson.null then return {'CONFLICT', tostring(existing)} end
 
 order['paymentId'] = paymentId
-redis.call('SET', orderKey, cjson.encode(order))
+redis.call('SET', orderKey, cjson.encode(order), 'KEEPTTL')
 return {'OK'}
 `;
 
@@ -671,7 +679,12 @@ async function evalWithSeedCheck(
 ): Promise<unknown[]> {
   const first = await evalScript(script, keys, [...args, "0"]);
   if (resultCode(first) !== "UNSEEDED") return first;
-  if (await tierHasOrders(eventId, tierName)) return ["LOST"];
+  if (await tierHasOrders(eventId, tierName)) {
+    // Either the counter was lost, or another first buyer started it and wrote
+    // their row between our two questions. Redis knows by now.
+    const again = await evalScript(script, keys, [...args, "0"]);
+    return resultCode(again) === "UNSEEDED" ? ["LOST"] : again;
+  }
   return evalScript(script, keys, [...args, "1"]);
 }
 
@@ -734,8 +747,8 @@ function currentBudgetWindow(now: number): ProviderBudgetWindow {
   return providerBudgetWindow;
 }
 
-// Starts a fresh budget window. Exposed for tests (and any future operator
-// tooling); the application itself never calls it.
+// Starts a fresh budget window. For the daily check and for tests; a buyer's
+// request never calls it.
 export function resetExpiryBudgetWindow(): void {
   providerBudgetWindow = null;
 }
@@ -1005,10 +1018,16 @@ export interface ReserveOutcome {
   boundOrderId?: string;
 }
 
+// `forgetAfterSeconds` is for practice orders only: Redis forgets them after a
+// while, the books keep them.
 export async function reserveBookingAttempt(
   order: Order,
-  totalInventory: number
+  totalInventory: number,
+  forgetAfterSeconds = 0
 ): Promise<ReserveOutcome> {
+  if (forgetAfterSeconds > 0 && !isPracticeEvent(order.eventId)) {
+    throw new Error("only a practice order may be forgotten");
+  }
   await reapExpiredHolds();
   const result = await evalWithSeedCheck(
     RESERVE_AND_CREATE_SCRIPT,
@@ -1020,7 +1039,13 @@ export async function reserveBookingAttempt(
       guestOrdersKey(order.ownerHash ?? ""),
       bookingAttemptKey(order.ownerHash ?? "", order.attemptId ?? ""),
     ],
-    [JSON.stringify(order), String(totalInventory), String(MAX_INVENTORY), redisKeyPrefix()],
+    [
+      JSON.stringify(order),
+      String(totalInventory),
+      String(MAX_INVENTORY),
+      redisKeyPrefix(),
+      String(forgetAfterSeconds),
+    ],
     order.eventId,
     order.tierName
   );
@@ -1127,6 +1152,41 @@ export async function getOrder(id: string): Promise<Order | undefined> {
 // key is absent.
 export async function peekOrder(id: string): Promise<Order | undefined> {
   return readOrder(id);
+}
+
+// Several stored orders at once, without side effects.
+export async function peekOrders(ids: string[]): Promise<Map<string, Order>> {
+  if (ids.length === 0) return new Map();
+  const orders = await redis.mget<(Order | null)[]>(...ids.map(orderKey));
+  return new Map(orders.flatMap((o, i) => (o && typeof o === "object" ? [[ids[i], o] as const] : [])));
+}
+
+// A tier's seat counter as stored, or null when there is none.
+export async function readSeatCounter(eventId: string, tierName: string): Promise<number | null> {
+  const raw = await redis.get<unknown>(inventoryKey(eventId, tierName));
+  return raw === null || raw === undefined ? null : Number(raw);
+}
+
+// Every order whose hold is still open.
+export async function pendingHoldIds(): Promise<string[]> {
+  return redis.zrange<string[]>(pendingHoldsKey(), 0, -1);
+}
+
+// Settles expired holds until none is left or no pass gets any further. For
+// the daily check, which has time for more than one request's worth of work.
+export async function settleExpiredHolds(deadline: number, maxPasses = 50): Promise<void> {
+  const seen = new Map<string, number>();
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const expired = await redis.zcount(pendingHoldsKey(), "-inf", Date.now());
+    if (expired === 0 || Date.now() > deadline) return;
+    // Holds that can't be settled now go to the back of the queue. Stop once
+    // the whole queue had its turn without getting shorter.
+    const key = String(expired);
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+    if (seen.get(key)! > Math.ceil(expired / HOLD_EXPIRY_BATCH_SIZE) + 1) return;
+    resetExpiryBudgetWindow();
+    await reapExpiredHolds();
+  }
 }
 
 // The newest orders created by one guest, at most `limit`, as stored. Reads

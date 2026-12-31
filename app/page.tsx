@@ -163,8 +163,8 @@ export default function Home() {
               </p>
               <p className="mt-2 font-body text-sm leading-relaxed text-text-muted">
                 Tickets live in the browser you booked with and can be added
-                to your calendar. Online cancellation and refunds aren&apos;t
-                available in this demo.
+                to your calendar. You can return them on the ticket page until
+                the show starts, and get back everything you paid.
               </p>
             </div>
             <div>

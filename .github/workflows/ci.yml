@@ -35,30 +35,12 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Start local test services (Redis, Upstash REST adapter, Postgres)
-        run: docker compose -f docker-compose.test.yml up -d --wait
-
-      - name: Wait for the Redis REST adapter
-        run: |
-          for i in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' \
-              -H 'Authorization: Bearer conticx_test_token' \
-              -H 'Content-Type: application/json' \
-              -X POST http://127.0.0.1:38079/ -d '["PING"]' || true)
-            if [ "$code" = "200" ]; then echo "adapter ready"; exit 0; fi
-            sleep 1
-          done
-          echo "Redis REST adapter did not become ready" >&2
-          docker compose -f docker-compose.test.yml logs >&2 || true
-          exit 1
-
-      # The test setup applies the database migrations itself.
+      # Starts its own local containers (Postgres, Redis, REST adapter), applies
+      # the migrations, runs unit and integration tests, and stops them again.
       - name: Test (unit + integration)
+        env:
+          CONTICX_TEST_SETS: "2"
         run: npm test
-
-      - name: Stop local test services
-        if: always()
-        run: docker compose -f docker-compose.test.yml down
 
       # Build with placeholder values on unreachable `.invalid` hosts.
       # The CI checkout has no .env.local, so build-time code cannot reach

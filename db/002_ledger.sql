@@ -426,7 +426,7 @@ select ids.order_id, o.event_id, o.tier_name, o.quantity, o.amount_cents, o.hold
        coalesce(o.returned_tickets, 0) as returned_tickets,
        coalesce(o.refund_tickets, 0) as refund_tickets,
        coalesce(o.refund_cents, 0) as refund_cents,
-       q.open_tickets, q.open_requests, q.oldest_open, q.done_cents, q.failed_cents, m.failed_later
+       o.owner_hash, q.own_returned, q.open_tickets, q.open_requests, q.oldest_open, q.done_cents, q.failed_cents, m.failed_later
   from (select order_id from conticx.payment_order union select order_id from conticx.entry) ids
   left join conticx.payment_order o on o.order_id = ids.order_id
   cross join lateral (
@@ -446,7 +446,8 @@ select ids.order_id, o.event_id, o.tier_name, o.quantity, o.amount_cents, o.hold
            (count(*) filter (where status = 'open'))::integer as open_requests,
            min(created_at) filter (where status = 'open') as oldest_open,
            coalesce(sum(amount_cents) filter (where status = 'done'), 0)::bigint as done_cents,
-           coalesce(sum(amount_cents) filter (where status = 'failed_later'), 0)::bigint as failed_cents
+           coalesce(sum(amount_cents) filter (where status = 'failed_later'), 0)::bigint as failed_cents,
+           coalesce(sum(tickets) filter (where status in ('done', 'failed_later')), 0)::integer as own_returned
       from conticx.refund_request where order_id = ids.order_id
   ) q;
 

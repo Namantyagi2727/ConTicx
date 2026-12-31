@@ -1060,19 +1060,20 @@ describe("found by random crashes", () => {
     const { orderId, paymentId, cookie } = await createOwnedOrder();
     getFake().pay(paymentId);
     expect((await webhook(signedEvent({ paymentId }))).status).toBe(200);
-    const requestId = randomUUID();
-    const refund = () =>
-      postRefund(
-        guestRequest(`/api/orders/${orderId}/refund`, { method: "POST", cookie, body: { requestId, tickets: 1 } }),
-        { params: Promise.resolve({ id: orderId }) }
-      );
-    // It stops after the refund is booked, before Redis hears about it.
-    const restore = failRedisCommand((body) => body.includes("BAD_TICKETS_RETURNED"));
-    expect((await refund()).status).toBe(503);
+    // It stops after the refund is booked, before Redis hears about it. The same
+    // script also runs before the refund, so it may only fail once there is one.
+    const restore = failRedisCommand((body) => getFake().allRefunds().length > 0 && body.includes("BAD_TICKETS_RETURNED"));
+    const res = await postRefund(
+      guestRequest(`/api/orders/${orderId}/refund`, { method: "POST", cookie, body: { requestId: randomUUID(), tickets: 1 } }),
+      { params: Promise.resolve({ id: orderId }) }
+    );
+    expect(res.status).toBe(503);
     restore();
-    expect((await refund()).status).toBe(200); // "refunded"
-    await adminDb()`update conticx.refund_request set created_at = now() - interval '2 minutes'`;
-    await finishOpenRefunds();
-    expect(Number(await makeTestRedis().get(`inventory:${EVENT}:${TIER}`))).toBe(CAPACITY);
+    const [request] = await adminDb()`select status from conticx.refund_request where order_id = ${orderId}`;
+    expect(request.status).toBe("done");
+    const freeSeats = async () => Number(await makeTestRedis().get(`inventory:${EVENT}:${TIER}`));
+    expect(await freeSeats()).toBe(CAPACITY - 1);
+    expect(await finishOpenRefunds()).toEqual({ looked: 1, failed: 0 });
+    expect(await freeSeats()).toBe(CAPACITY);
   });
 });

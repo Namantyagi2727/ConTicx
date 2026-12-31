@@ -457,13 +457,23 @@ function CheckoutContent() {
   if (result?.kind === "pending") {
     return (
       <StatusCard
-        title={result.refused ? "We couldn't set up payment yet" : "Still setting up your payment"}
+        title={
+          !result.orderId
+            ? "We can't reach the booking service"
+            : result.refused
+              ? "We couldn't set up payment yet"
+              : "Still setting up your payment"
+        }
         tone="muted"
       >
-        Your tickets stay reserved for this booking
-        {secondsLeft !== null ? ` (${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")} left)` : ""}
-        . Try again to pick up this same booking — trying again never books
-        twice. If you already paid, your ticket will show up on your order page.
+        {result.orderId
+          ? `Your tickets stay reserved for this booking${
+              secondsLeft !== null
+                ? ` (${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")} left)`
+                : ""
+            }. If you already paid, your ticket will show up on your order page.`
+          : "We don't know yet whether any tickets are reserved for you."}{" "}
+        Try again to pick up this same booking — trying again never books twice.
         <button
           type="button"
           onClick={() => {

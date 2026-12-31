@@ -10,10 +10,14 @@ import { randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   cancelPayment,
+  confirmWithTestCard,
   createPayment,
+  findMessage,
   findPaymentForOrder,
   isTestSecretKey,
+  listMovements,
   listRefunds,
+  refundOutsideApp,
   retrievePayment,
   sendRefund,
   stripe,
@@ -156,5 +160,31 @@ describe("Stripe's test mode behaves as the app expects", () => {
       code: "charge_already_refunded",
     });
     expect(await listRefunds(payment.id)).toHaveLength(1);
+  });
+
+  it("takes one of two payment attempts, and shows messages and movements for the break-it page", async () => {
+    const since = Math.floor(Date.now() / 1000);
+    const { payment } = await newPayment();
+    const attempt = () => confirmWithTestCard(payment.id, randomUUID(), "https://example.com/return");
+    const kinds = (await Promise.all([attempt(), attempt()])).map((a) => a.kind);
+    expect(kinds).toContain("paid");
+    const refundId = await refundOutsideApp(payment.id, randomUUID());
+
+    // Stripe writes its messages a moment later.
+    const waitFor = async (type: string, id: string) => {
+      for (let i = 0; i < 20; i++) {
+        const message = await findMessage(type, id, since);
+        if (message) return message;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      throw new Error(`no ${type} message after ten seconds`);
+    };
+    expect((await waitFor("payment_intent.succeeded", payment.id)).livemode).toBe(false);
+    await waitFor("refund.created", refundId);
+
+    const movements = await listMovements(since - 5, Math.floor(Date.now() / 1000) + 5);
+    const ours = movements!.filter((m) => m.paymentId === payment.id);
+    expect(ours.map((m) => m.sourceId?.slice(0, 3))).toEqual(["ch_", "re_"]);
+    expect(ours[1].sourceId).toBe(refundId);
   });
 });
