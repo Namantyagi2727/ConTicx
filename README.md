@@ -1,9 +1,12 @@
-# Break a payment, and every dollar still adds up
+# ConTicx · Concert ticket payments
 
-ConTicx is a concert-ticket booking app (Next.js, Upstash Redis, Postgres,
-Stripe in **test mode**) with its own double-entry ledger, refunds and a daily
-check against Stripe. It is a portfolio project: it takes no real money and
-**is not production software**.
+What happens if two buyers grab the last ticket or Stripe sends the same payment event three times? ConTicx uses atomic Redis holds for inventory and a double-entry ledger in Postgres. **Stripe runs in test mode. No real money moves.**
+
+[Try five failures locally](#the-break-it-page) · [Inspect the ledger](#the-ledger) · [See the architecture](#architecture)
+
+![A sample $99 sale splits into $95.83 in the Stripe balance and $3.17 in fees. The ledger lines sum to zero.](README-art/ledger.svg)
+
+Two tickets cost $99 in this example. The ledger records the sale, Stripe’s fee and the remaining balance in whole cents. Postgres rejects an entry if its lines don’t add up to zero.
 
 ## The break-it page
 
