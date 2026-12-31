@@ -6,7 +6,7 @@
 import { claimInstallation } from "./payment-orders";
 import { redis } from "./redis";
 import { redisKeyPrefix, rk } from "./redis-keys";
-import { stripeAccountId, type ProviderRequestOptions } from "./stripe";
+import { stripeAccount, type ProviderRequestOptions } from "./stripe";
 
 let confirmed: string | null = null;
 
@@ -20,7 +20,11 @@ export async function installationMatches(options?: ProviderRequestOptions): Pro
   ].join("|");
   if (confirmed === settings) return true;
 
-  const id = await claimInstallation(namespace, await stripeAccountId(options));
+  const account = await stripeAccount(options);
+  // An account that settles in another currency would convert every payment,
+  // and our books are in dollars only.
+  if (account.currency !== null && account.currency !== "USD") return false;
+  const id = await claimInstallation(namespace, account.id);
   if (!id) return false;
   await redis.set(rk("installation"), id, { nx: true });
   if ((await redis.get<string>(rk("installation"))) !== id) return false;

@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { errorKind, runLogged, type RequestLog } from "@/lib/log";
+import { errorKind, logEvent, runLogged, type RequestLog } from "@/lib/log";
 import { bookingUnavailable, paymentsUnavailableResponse } from "@/lib/app-mode";
 import { getEvent } from "@/lib/events";
 import {
@@ -18,6 +18,7 @@ import {
   reserveBookingAttempt,
 } from "@/lib/store";
 import { ensureOrderPayment } from "@/lib/booking";
+import { ticketsBeingRefunded } from "@/lib/ledger";
 import { installationMatches } from "@/lib/installation";
 import { checkRequestOrigin } from "@/lib/app-origin";
 import { authenticateGuest, ownsOrder } from "@/lib/guest-session";
@@ -26,6 +27,7 @@ import {
   isValidAttemptId,
   jsonNoStore,
   originRejected,
+  readSmallJson,
   sessionRequired,
   toOrderView,
 } from "@/lib/order-access";
@@ -51,8 +53,14 @@ async function listOrders(request: Request): Promise<Response> {
   const guest = await authenticateGuest(request);
   if (!guest) return sessionRequired();
   const orders = await listGuestOrders(guest.ownerHash, GUEST_ORDER_LIST_LIMIT);
+  const own = orders.filter((o) => ownsOrder(o, guest.ownerHash));
+  // The list still opens without Postgres, only without this detail.
+  const refunding = await ticketsBeingRefunded(own.map((o) => o.id)).catch((err) => {
+    logEvent("warn", "order.list_without_refunds", { errorKind: errorKind(err) });
+    return new Map<string, number>();
+  });
   return jsonNoStore({
-    orders: orders.filter((o) => ownsOrder(o, guest.ownerHash)).map(toOrderView),
+    orders: own.map((o) => ({ ...toOrderView(o), ticketsRefunding: refunding.get(o.id) ?? 0 })),
   });
 }
 
@@ -97,8 +105,8 @@ async function handleBooking(request: Request, log: RequestLog): Promise<Respons
   const guest = await authenticateGuest(request);
   if (!guest) return sessionRequired();
 
-  const body = await request.json().catch(() => null);
-  const eventId = body?.eventId;
+  const body = await readSmallJson(request);
+  const eventId = typeof body?.eventId === "string" ? body.eventId : "";
   const tierName = body?.tierName;
   const quantity = Number(body?.quantity);
   const attemptId = body?.attemptId;

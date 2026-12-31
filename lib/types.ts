@@ -42,6 +42,9 @@ export interface Order {
   amountCents: number; // total charged: (unitPriceCents × quantity) + feeCents
   currency: string;
   status: OrderStatus;
+  // How many of these tickets were returned. Only ever goes up; their seats are
+  // free again. Follows Postgres (applyPaidOrder in lib/store.ts).
+  ticketsReturned?: number;
   // Copy of the Stripe payment id saved in Postgres (lib/payment-orders.ts).
   paymentId?: string;
   holdExpiresAt: number; // epoch ms
@@ -71,6 +74,9 @@ export interface OrderView {
   amountCents: number;
   currency: string;
   status: OrderStatus;
+  ticketsReturned: number;
+  // Only in the list of orders: tickets with a refund under way.
+  ticketsRefunding?: number;
   holdExpiresAt: number;
   createdAt: number;
 }

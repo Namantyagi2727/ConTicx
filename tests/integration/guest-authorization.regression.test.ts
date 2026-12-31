@@ -4,7 +4,7 @@ import { POST as guestSession } from "@/app/api/guest-session/route";
 import { GET as listOrders, POST as createOrder } from "@/app/api/orders/route";
 import { GET as readOrder } from "@/app/api/orders/[id]/route";
 import { GET as orderStatus } from "@/app/api/orders/[id]/status/route";
-import { POST as refund } from "@/app/api/orders/[id]/refund/route";
+import { GET as refundOptions, POST as refund } from "@/app/api/orders/[id]/refund/route";
 import { POST as webhook } from "@/app/api/webhooks/stripe/route";
 import AdminPage from "@/app/admin/page";
 import { GUEST_SESSION_TTL_SECONDS } from "@/lib/constants";
@@ -13,6 +13,7 @@ import { reserveAndCreateOrder } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
 import { TEST_APP_ORIGIN } from "../setup/constants";
+import { adminDb } from "../helpers/database";
 import { makeTestRedis, snapshotRedis } from "../helpers/redis";
 import { makeOrder } from "../helpers/orders";
 import { signedEvent } from "../helpers/webhook";
@@ -400,23 +401,114 @@ describe("browser mutations require the trusted origin", () => {
   });
 });
 
-describe("refunds and the organizer view are disabled", () => {
-  it("refuses a refund for the owning guest with zero provider or store side effects", async () => {
-    const { orderId } = await createOwnedOrder();
-    const order = (await r.get<Order>(`order:${orderId}`))!;
-    order.status = "succeeded";
-    await r.set(`order:${orderId}`, order);
-    const before = await snapshot();
-    const calls = providerCalls();
+describe("returning tickets is limited to the owning guest", () => {
+  const params = (id: string) => ({ params: Promise.resolve({ id }) });
+  const readRefund = (id: string, cookie?: string | null) =>
+    refundOptions(guestRequest(`/api/orders/${id}/refund`, { cookie }), params(id));
+  const askRefund = (id: string, cookie?: string | null, origin?: string | null) =>
+    refund(
+      guestRequest(`/api/orders/${id}/refund`, { method: "POST", cookie, origin, body: { requestId: randomUUID(), tickets: 1 } }),
+      params(id)
+    );
+  // Everything a refused call could have touched.
+  const everything = async () => [
+    await snapshot(),
+    providerCalls(),
+    JSON.stringify([
+      await adminDb()`select * from conticx.refund_request`,
+      await adminDb()`select * from conticx.payment_order order by order_id`,
+      await adminDb()`select * from conticx.entry order by id`,
+    ]),
+  ];
 
-    const res = await refund();
+  async function paidOrder(quantity = 1) {
+    const created = await createOwnedOrder(undefined, quantity);
+    getFake().pay(created.paymentId);
+    expect((await webhook(signedEvent({ paymentId: created.paymentId }))).status).toBe(200);
+    return created;
+  }
 
-    expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ error: "Online refunds are not available." });
-    expect(providerCalls()).toBe(calls);
-    expect(await snapshot()).toBe(before);
+  it("lets the owner see what can be returned, and return it, without provider detail", async () => {
+    const { orderId, cookie } = await paidOrder();
+    const seen = await readRefund(orderId, cookie);
+    const done = await askRefund(orderId, cookie);
+    for (const res of [seen, done]) {
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.text()).not.toMatch(/pi_|re_\d|txn_|_secret_|ownerHash/);
+    }
+    expect((await r.get<Order>(`order:${orderId}`))!.status).toBe("refunded");
   });
 
+  it("gives another guest the same generic 404 as a missing order, and nothing happens", async () => {
+    const { orderId } = await paidOrder();
+    const guestB = await newGuest();
+    const before = await everything();
+    for (const id of [orderId, randomUUID(), "../../refunds", "x".repeat(300)]) {
+      for (const res of [await readRefund(id, guestB), await askRefund(id, guestB)]) {
+        expect(res.status).toBe(404);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(await res.json()).toEqual({ error: "Order not found" });
+      }
+    }
+    expect(await everything()).toEqual(before);
+  });
+
+  it("refuses a missing, malformed or unknown session with 401, and nothing happens", async () => {
+    const { orderId } = await paidOrder();
+    const before = await everything();
+    for (const cookie of [null, "conticx_guest=not-a-credential", "conticx_guest=", forgedCookie()]) {
+      expect((await readRefund(orderId, cookie)).status).toBe(401);
+      expect((await askRefund(orderId, cookie)).status).toBe(401);
+    }
+    expect(await everything()).toEqual(before);
+  });
+
+  it("refuses the owner's own request from any other origin", async () => {
+    const { orderId, cookie } = await paidOrder();
+    const before = await everything();
+    for (const origin of [null, "null", "not a url", "http://localhost:3000", "https://localhost", "http://evil.example"]) {
+      expect((await askRefund(orderId, cookie, origin)).status).toBe(403);
+    }
+    expect(await everything()).toEqual(before);
+  });
+
+  it("keeps the limit: 20 requests per guest, then 429 before Stripe or the books are asked", async () => {
+    const { orderId, cookie } = await paidOrder();
+    const other = await paidOrder();
+    const third = await paidOrder();
+    delete process.env.CONTICX_RATE_LIMITS;
+    try {
+      for (let i = 0; i < 20; i++) expect((await askRefund(orderId, cookie)).status).not.toBe(429);
+      const before = await everything();
+      const res = await askRefund(orderId, cookie);
+      expect(res.status).toBe(429);
+      expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect(await everything()).toEqual(before);
+
+      // Another guest at the same address still can, until the address has had 40.
+      for (let i = 0; i < 20; i++) expect((await askRefund(other.orderId, other.cookie)).status).not.toBe(429);
+      expect((await askRefund(third.orderId, third.cookie)).status).toBe(429);
+      // A stranger learns nothing about limits.
+      expect((await askRefund(orderId, third.cookie)).status).toBe(404);
+    } finally {
+      process.env.CONTICX_RATE_LIMITS = "off";
+    }
+  });
+
+  it("bounds how often what can be returned is read", async () => {
+    const { orderId, cookie } = await paidOrder();
+    delete process.env.CONTICX_RATE_LIMITS;
+    try {
+      for (let i = 0; i < 40; i++) expect((await readRefund(orderId, cookie)).status).toBe(200);
+      expect((await readRefund(orderId, cookie)).status).toBe(429);
+    } finally {
+      process.env.CONTICX_RATE_LIMITS = "off";
+    }
+  });
+});
+
+describe("the organizer view is disabled", () => {
   it("renders the organizer view as not-found without reading anything", async () => {
     await seedExpiredHold();
     const before = await snapshot();

@@ -6,6 +6,8 @@ import QRCode from "qrcode";
 import { getEvent } from "@/lib/events";
 import { buildEventIcs, icsFileName } from "@/lib/calendar";
 import { Icon } from "./Icon";
+import { RefundPanel } from "./RefundPanel";
+import { useRefund } from "./useRefund";
 import { formatCents, formatDateStamp, formatDoorsTime, formatTime } from "@/lib/format";
 import { SAME_BROWSER_NOTE } from "@/lib/guest-client";
 import { posterColorClasses } from "@/lib/theme";
@@ -26,12 +28,27 @@ function downloadCalendarFile(event: EventRecord, order: OrderView) {
   URL.revokeObjectURL(url);
 }
 
-// The printed e-ticket for one of the guest's own orders. Display only:
-// online cancellation and refunds are disabled until the refund phase adds
-// authorization and duplicate-safe provider handling.
+// The printed e-ticket for one of the guest's own orders, with the part where
+// its tickets can be returned.
 export function Ticket({ order }: { order: OrderView }) {
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  const refunded = order.status === "refunded";
+  const refund = useRefund(order.id);
+  const { view, current } = refund;
+  // The refund answer is newer than the order this page was opened with. An
+  // answer without any bought tickets says nothing about this one.
+  const tickets = view && view.tickets.bought > 0 ? view.tickets : null;
+  const valid = tickets?.valid ?? order.quantity - order.ticketsReturned;
+  const returned = tickets?.returned ?? order.ticketsReturned;
+  const refunded = order.status === "refunded" || valid === 0;
+  // Tickets on their way back aren't usable, also before the server lists them.
+  const listed = view?.requests.some((r) => r.id === current?.id);
+  const refunding = Math.min(
+    valid,
+    (tickets?.refunding ?? 0) + (current && !listed ? current.tickets : 0)
+  );
+  const usable = valid - refunding;
+  // Until we know whether a refund is running, don't call any ticket valid.
+  const unknown = !view && (refund.load === "loading" || refund.unfinishedUnknown);
   const event = getEvent(order.eventId);
   const colors = event ? posterColorClasses[event.posterColor] : null;
   // The date this ticket was sold for. The catalog's own date moves on.
@@ -130,8 +147,14 @@ export function Ticket({ order }: { order: OrderView }) {
               STATUS
             </p>
             <p className="font-mono text-sm font-bold">
-              {refunded ? "VOID — REFUNDED" : "VALID FOR ENTRY"}
+              {refunded ? "VOID — REFUNDED" : unknown ? "CHECKING…" : `${usable} VALID FOR ENTRY`}
             </p>
+            {!refunded && !unknown && refunding > 0 && (
+              <p className="font-mono text-sm font-bold">{refunding} BEING RETURNED</p>
+            )}
+            {!refunded && returned > 0 && (
+              <p className="font-mono text-sm font-bold">{returned} RETURNED</p>
+            )}
           </div>
         </div>
 
@@ -147,23 +170,20 @@ export function Ticket({ order }: { order: OrderView }) {
         )}
       </div>
 
+      <RefundPanel refund={refund} />
+
       <div className="mt-6 text-center">
-        {event && !refunded && (
+        {event && !refunded && !unknown && usable > 0 && (
           <button
             type="button"
-            onClick={() => downloadCalendarFile(event, order)}
+            onClick={() => downloadCalendarFile(event, { ...order, quantity: usable })}
             className="mb-4 inline-flex min-h-11 items-center gap-2 border border-ink-line px-4 font-mono text-sm font-bold tracking-wide text-text transition-colors hover:border-flame hover:text-flame"
           >
             <Icon name="calendar" size={16} />
             ADD TO CALENDAR (.ics)
           </button>
         )}
-        {!refunded && (
-          <p className="font-body text-sm text-text-faint">
-            Online cancellation and refunds aren&apos;t available yet.
-          </p>
-        )}
-        <p className="mt-2 font-body text-sm text-text-faint">{SAME_BROWSER_NOTE}</p>
+        <p className="font-body text-sm text-text-faint">{SAME_BROWSER_NOTE}</p>
         <div className="mt-3 flex flex-wrap justify-center gap-x-6">
           <Link
             href="/my-tickets"

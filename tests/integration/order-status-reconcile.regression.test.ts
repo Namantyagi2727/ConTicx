@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { GET as orderStatus } from "@/app/api/orders/[id]/status/route";
+import { forgetInstallation } from "@/lib/installation";
 import { getReconciliationFlag, updateOrderStatus } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { getFake } from "../setup/integration";
-import { makeTestRedis } from "../helpers/redis";
+import { bookedMovements } from "../helpers/books";
+import { makeTestRedis, snapshotRedis } from "../helpers/redis";
 import { createOwnedOrder, guestRequest } from "../helpers/guest";
 
 // The buyer's status refresh follows the same binding and outcome rules as
@@ -154,6 +156,26 @@ describe("[regression] order status refresh uses the shared reconciliation polic
     expect(getFake().calls.length).toBe(calls);
   });
 
+  it("returns the stored view and does nothing when the database belongs to another account", async () => {
+    const { orderId, paymentId, cookie } = await createOwnedOrder();
+    getFake().pay(paymentId);
+    forgetInstallation();
+    getFake().accountId = "acct_other";
+    const before = await snapshotRedis(r);
+    const reads = paymentReads().length;
+
+    const res = await poll(orderId, cookie);
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).status).toBe("pending");
+    expect(paymentReads()).toHaveLength(reads);
+    expect(await bookedMovements()).toEqual([]);
+    expect(await snapshotRedis(r)).toBe(before);
+
+    getFake().accountId = "acct_fake";
+    expect((await (await poll(orderId, cookie)).json()).status).toBe("succeeded");
+  });
+
   it("returns the stored view, without provider detail, when Stripe fails", async () => {
     // Canceled at Stripe, so a guess would free the seat.
     const { orderId, paymentId, cookie } = await createOwnedOrder();
@@ -179,6 +201,7 @@ describe("[regression] order status refresh uses the shared reconciliation polic
         "id",
         "quantity",
         "status",
+        "ticketsReturned",
         "tierName",
         "unitPriceCents",
       ].sort()

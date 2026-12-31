@@ -8,6 +8,10 @@
 //     back there. A canceled payment can't be paid, a succeeded one can't be
 //     canceled.
 //   - Lists return the newest first, 100 at most, with has_more.
+//   - Every change to the balance is a movement (txn_...) with amount, fee and
+//     net. A paid charge has one, a refund has one, and a refund that fails
+//     after the money left has a second one that brings it back.
+//   - The refunds of a payment can't add up to more than was paid.
 //
 // It is not a Stripe simulator. What the real test mode does is checked by
 // the separate live tests. Tests switch special cases on with explicit knobs.
@@ -35,6 +39,30 @@ export interface FakePayment {
   metadata: Record<string, string>;
 }
 
+export interface FakeMovement {
+  id: string;
+  object: "balance_transaction";
+  type: string;
+  amount: number;
+  fee: number;
+  net: number;
+  currency: string;
+  created: number;
+  source: string;
+}
+
+export interface FakeRefund {
+  id: string;
+  object: "refund";
+  status: string;
+  amount: number;
+  payment_intent: string;
+  created: number;
+  metadata: Record<string, string>;
+  balance_transaction: string | null;
+  failure_balance_transaction: string | null;
+}
+
 // Per-request control over POST /v1/payment_intents, consumed one per create
 // call in arrival order. Driven by promises, never by sleeps.
 export interface CreateGate {
@@ -52,10 +80,14 @@ export class FakeStripe {
   readonly calls: RecordedCall[] = [];
   private readonly payments = new Map<string, FakePayment>();
   private readonly keys = new Map<string, SavedAnswer>();
+  private readonly charges = new Map<string, { id: string; movement: string }>(); // by payment id
+  private readonly refunds = new Map<string, FakeRefund>();
+  private readonly movements = new Map<string, FakeMovement>();
   private server: Server | null = null;
   private seq = 0;
 
   accountId = "acct_fake";
+  accountCurrency = "usd";
   // Every answer waits this long: drives the app's own time limit.
   delayMs = 0;
   getReturnsNonJson = false;
@@ -79,6 +111,18 @@ export class FakeStripe {
   // Refuses every create request with this answer.
   createRefusal: { status: number; code: string } | null = null;
   readonly createGates: CreateGate[] = [];
+  // Stripe is late with the fee record of paid charges.
+  movementsLate = false;
+  // Refund lists answer 500.
+  refundListReturns500 = false;
+  // Like createErrors, for POST /v1/refunds.
+  refundErrors: { count: number; when: "before" | "after" } = { count: 0, when: "before" };
+  // The connection breaks after a refund was made: no answer at all.
+  refundAnswersLost = 0;
+  // Refuses every refund with this code.
+  refundRefusal: string | null = null;
+  // "waiting": new refunds stay pending and move no money until settleRefund().
+  refundMode: "instant" | "waiting" = "instant";
 
   async start(port = 0): Promise<string> {
     this.server = createServer((req, res) => {
@@ -105,8 +149,18 @@ export class FakeStripe {
     this.calls.length = 0;
     this.payments.clear();
     this.keys.clear();
+    this.charges.clear();
+    this.refunds.clear();
+    this.movements.clear();
+    this.movementsLate = false;
+    this.refundListReturns500 = false;
+    this.refundErrors = { count: 0, when: "before" };
+    this.refundAnswersLost = 0;
+    this.refundRefusal = null;
+    this.refundMode = "instant";
     this.seq = 0;
     this.accountId = "acct_fake";
+    this.accountCurrency = "usd";
     this.delayMs = 0;
     this.getReturnsNonJson = false;
     this.getReturns500 = false;
@@ -152,6 +206,127 @@ export class FakeStripe {
     return payment;
   }
 
+  refundCalls(): RecordedCall[] {
+    return this.calls.filter((c) => c.method === "POST" && c.path === "/v1/refunds");
+  }
+
+  allRefunds(): FakeRefund[] {
+    return [...this.refunds.values()];
+  }
+
+  // Everything that ever changed the balance, oldest first. The truth the
+  // books are compared with.
+  allMovements(): FakeMovement[] {
+    for (const payment of this.payments.values()) this.chargeOf(payment);
+    return [...this.movements.values()];
+  }
+
+  balance(): number {
+    return this.allMovements().reduce((sum, m) => sum + m.net, 0);
+  }
+
+  // A refund somebody makes in Stripe's dashboard.
+  dashboardRefund(paymentId: string, amount: number): FakeRefund {
+    const made = this.makeRefund(paymentId, amount, {});
+    if (typeof made === "string") throw new Error(`fake stripe: ${made}`);
+    return made;
+  }
+
+  // The money of a waiting refund leaves now.
+  settleRefund(id: string): void {
+    const refund = this.refunds.get(id)!;
+    if (refund.balance_transaction) return;
+    refund.balance_transaction = this.move("refund", -refund.amount, 0, refund.id);
+    refund.status = "succeeded";
+  }
+
+  // The bank sends a refund back. If its money had left, it returns.
+  failRefund(id: string): void {
+    const refund = this.refunds.get(id)!;
+    if (refund.status === "failed") return;
+    refund.status = "failed";
+    if (refund.balance_transaction) {
+      refund.failure_balance_transaction = this.move("refund_failure", refund.amount, 0, refund.id);
+    }
+  }
+
+  private move(type: string, amount: number, fee: number, source: string): string {
+    const id = `txn_${++this.seq}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const created = Math.floor(Date.now() / 1000);
+    this.movements.set(id, {
+      id, object: "balance_transaction", type, amount, fee, net: amount - fee, currency: "usd", created, source,
+    });
+    return id;
+  }
+
+  // The charge of a paid payment, made the first time it is needed: tests may
+  // set a payment to succeeded directly.
+  private chargeOf(payment: FakePayment): { id: string; movement: string } | null {
+    if (payment.status !== "succeeded") return null;
+    let charge = this.charges.get(payment.id);
+    if (!charge) {
+      const id = `ch_${payment.id.slice(3)}`;
+      const fee = Math.round(payment.amount * 0.029) + 30;
+      charge = { id, movement: this.move("charge", payment.amount, fee, id) };
+      this.charges.set(payment.id, charge);
+    }
+    return charge;
+  }
+
+  private refundedOf(paymentId: string): number {
+    return this.allRefunds()
+      .filter((r) => r.payment_intent === paymentId && r.status !== "failed" && r.status !== "canceled")
+      .reduce((sum, r) => sum + r.amount, 0);
+  }
+
+  // Returns the refund, or the error code Stripe would answer.
+  private makeRefund(paymentId: string, amount: number, metadata: Record<string, string>): FakeRefund | string {
+    const payment = this.payments.get(paymentId);
+    if (!payment || !this.chargeOf(payment)) return "resource_missing";
+    const left = payment.amount - this.refundedOf(paymentId);
+    if (left === 0) return "charge_already_refunded";
+    if (!(amount > 0) || amount > left) return "amount_too_large_for_this_fake";
+    const refund: FakeRefund = {
+      id: `re_${++this.seq}${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+      object: "refund",
+      status: "pending",
+      amount,
+      payment_intent: paymentId,
+      created: Math.floor(Date.now() / 1000),
+      metadata,
+      balance_transaction: null,
+      failure_balance_transaction: null,
+    };
+    this.refunds.set(refund.id, refund);
+    if (this.refundMode === "instant") this.settleRefund(refund.id);
+    return refund;
+  }
+
+  private showPayment(payment: FakePayment): unknown {
+    const charge = this.chargeOf(payment);
+    if (!charge) return { ...payment, latest_charge: null };
+    return {
+      ...payment,
+      latest_charge: {
+        id: charge.id,
+        object: "charge",
+        amount_refunded: this.refundedOf(payment.id),
+        balance_transaction: this.movementsLate ? null : this.movements.get(charge.movement),
+      },
+    };
+  }
+
+  private showRefund(refund: FakeRefund): unknown {
+    const show = (id: string | null) => (id ? this.movements.get(id) : null);
+    return {
+      ...refund,
+      balance_transaction: show(refund.balance_transaction),
+      ...(refund.failure_balance_transaction
+        ? { failure_balance_transaction: show(refund.failure_balance_transaction) }
+        : {}),
+    };
+  }
+
   // Puts a payment in place directly, for states a test can't reach otherwise.
   seedPayment(p: Partial<FakePayment> & { id: string; orderId?: string }): FakePayment {
     const { orderId, ...rest } = p;
@@ -184,7 +359,11 @@ export class FakeStripe {
 
     if (method === "GET" && path === "/v1/account") {
       if (this.accountReturns500) return fail(res, 500, "api_error");
-      return send(res, 200, { id: this.accountId, object: "account" });
+      return send(res, 200, {
+        id: this.accountId,
+        object: "account",
+        default_currency: this.accountCurrency,
+      });
     }
 
     if (method === "POST" && path === "/v1/payment_intents") return this.create(res, body, idempotencyKey);
@@ -211,7 +390,27 @@ export class FakeStripe {
       const wait = this.getDelayMsFor.get(id);
       if (wait) await sleep(wait);
       const payment = this.payments.get(id);
-      return payment ? send(res, 200, payment) : fail(res, 404, "invalid_request_error", "resource_missing");
+      return payment
+        ? send(res, 200, this.showPayment(payment))
+        : fail(res, 404, "invalid_request_error", "resource_missing");
+    }
+
+    if (method === "POST" && path === "/v1/refunds") return this.createRefund(res, body, idempotencyKey);
+
+    if (method === "GET" && path === "/v1/refunds") {
+      if (this.refundListReturns500) return fail(res, 500, "api_error");
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? 10), 100);
+      let rows = this.allRefunds()
+        .reverse()
+        .filter((r) => r.payment_intent === url.searchParams.get("payment_intent"));
+      const after = url.searchParams.get("starting_after");
+      if (after) rows = rows.slice(rows.findIndex((r) => r.id === after) + 1);
+      return send(res, 200, {
+        object: "list",
+        url: "/v1/refunds",
+        has_more: rows.length > limit,
+        data: rows.slice(0, limit).map((r) => this.showRefund(r)),
+      });
     }
 
     fail(res, 404, "invalid_request_error", "fake_unhandled_route");
@@ -263,6 +462,36 @@ export class FakeStripe {
     if (gate?.response) await gate.response;
     if (this.createResponseDelayMs > 0) await sleep(this.createResponseDelayMs);
     send(res, saved.answer.status, saved.answer.body);
+  }
+
+  private createRefund(res: ServerResponse, body: Record<string, string>, key: string | null): void {
+    const fingerprint = JSON.stringify(Object.entries(body).sort());
+    const saved = key ? this.keys.get(key) : undefined;
+    if (saved) {
+      if (saved.fingerprint !== fingerprint) return fail(res, 400, "idempotency_error");
+      return send(res, saved.answer!.status, saved.answer!.body);
+    }
+    const failing = this.refundErrors.count > 0;
+    if (failing) this.refundErrors.count--;
+
+    let answer: { status: number; body: unknown };
+    if (this.refundRefusal) {
+      answer = { status: 400, body: errorBody("invalid_request_error", this.refundRefusal) };
+    } else if (failing && this.refundErrors.when === "before") {
+      answer = { status: 500, body: errorBody("api_error") };
+    } else {
+      const made = this.makeRefund(body.payment_intent, Number(body.amount), metadataOf(body));
+      if (typeof made === "string") answer = { status: 400, body: errorBody("invalid_request_error", made) };
+      else if (failing) answer = { status: 500, body: errorBody("api_error") };
+      else answer = { status: 200, body: this.showRefund(made) };
+    }
+    if (key) this.keys.set(key, { fingerprint, answer });
+    if (this.refundAnswersLost > 0) {
+      this.refundAnswersLost--;
+      res.destroy();
+      return;
+    }
+    send(res, answer.status, answer.body);
   }
 
   private list(res: ServerResponse, query: URLSearchParams): void {

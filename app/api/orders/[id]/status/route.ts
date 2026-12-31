@@ -1,7 +1,9 @@
 import { isValidPaymentId, retrievePayment } from "@/lib/stripe";
 import { errorKind, runLogged, type RequestLog } from "@/lib/log";
 import { bookingUnavailable } from "@/lib/app-mode";
-import { peekOrder, reconcileRetrievedPayment } from "@/lib/store";
+import { installationMatches } from "@/lib/installation";
+import { finishOrderRefunds } from "@/lib/refunds";
+import { reconcileRetrievedPayment } from "@/lib/store";
 import { limitStatusCheck, rateLimitedResponse } from "@/lib/rate-limit";
 import {
   jsonNoStore,
@@ -65,10 +67,12 @@ async function handle(
     // Best effort: a provider or Redis hiccup leaves the stored status as it
     // is, and the page simply polls again.
     try {
-      const retrieved = await retrievePayment(paymentId);
+      const retrieved = (await installationMatches())
+        ? await retrievePayment(paymentId)
+        : ({ ok: false } as const);
       if (retrieved.ok) {
         await reconcileRetrievedPayment(retrieved.payment, paymentId);
-        order = (await peekOrder(order.id)) ?? order;
+        order = (await finishOrderRefunds(order.id)) ?? order;
       }
     } catch (err) {
       log.set({ reason: "refresh_failed", errorKind: errorKind(err) });

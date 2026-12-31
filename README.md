@@ -6,10 +6,10 @@ shows, pick a GA or VIP tier, get a ten-minute seat hold, pay with a Stripe
 test card, and get a QR-code ticket you can add to your calendar.
 
 It is a portfolio project. The interesting part is the booking and payment
-work underneath: seats that can't be oversold, signed Stripe messages, guest
-ownership without accounts, retries that don't book twice, and careful
-handling of payments whose outcome is not known. **It is not production
-software.** It takes no real money.
+work underneath: seats that can't be oversold, a ledger for the money, refunds,
+signed Stripe messages, guest ownership without accounts, retries that don't
+book twice, and careful handling of payments whose outcome is not known.
+**It is not production software.** It takes no real money.
 
 ## Demo
 
@@ -47,13 +47,14 @@ flowchart LR
   subgraph server["Next.js route handlers"]
     gate{"CONTICX_MODE"}
     refuse["503 browse_only<br/>no database, no Stripe"]
-    routes["guest session, orders, order status"]
+    routes["guest session, orders,<br/>order status, refunds"]
     booking["lib/booking, lib/store<br/>holds and payment rules"]
+    books["lib/ledger-sync, lib/refunds<br/>books money, returns tickets"]
     webhook["webhook route<br/>Stripe signature check"]
   end
 
   redis[("Upstash Redis<br/>seats, holds, orders, limits")]
-  pg[("Postgres<br/>order row: payment id or closed")]
+  pg[("Postgres<br/>order rows, ledger,<br/>refund requests")]
   stripe["Stripe API<br/>(test mode)"]
 
   pages -->|"/api/*"| gate
@@ -63,6 +64,10 @@ flowchart LR
   webhook --> booking
   booking <--> redis
   booking <--> pg
+  routes --> books
+  booking --> books
+  books <--> pg
+  books -->|"read payment, send and list refunds"| stripe
   booking -->|"create, read, list, cancel"| stripe
   pages --> form
   form -->|"confirm card"| stripe
@@ -70,8 +75,8 @@ flowchart LR
 ```
 
 - **Redis** hands out seats. Each state change is one Lua script.
-- **Postgres** holds one row per order: which Stripe payment belongs to it and
-  for how much, or that the order was closed before a payment was saved.
+- **Postgres** holds the order rows (payment id and amount, or closed), the
+  ledger and the refund requests.
 - **Stripe** says what happened to the money.
 - The event list is a static module. There is no background worker: expired
   holds are settled on later requests, a few at a time.
@@ -97,6 +102,65 @@ hold runs out. The seats are freed then: the app cancels the payment at
 Stripe, reads it again, and frees the seats only if it is `canceled`. A
 `succeeded` payment is a sale. No answer keeps the seats held.
 
+## The ledger
+
+Double entry in whole cents, in Postgres
+([`db/002_ledger.sql`](db/002_ledger.sql)). The lines of one entry add up to
+zero. The accounts are the Stripe balance, Stripe's fees, sales, refunds, and
+**owed to buyers**: money that arrived for a closed, unknown or already paid
+order. Two GA tickets for $99.00, with a $3.17 Stripe fee:
+
+| Entry (cents) | Stripe balance | Fees | Sales | Refunds | Owed to buyers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sale | +9583 | +317 | −9900 | | |
+| Refund of one ticket | −4950 | | | +4950 | |
+| Instead of a sale: money for a closed order | +9583 | +317 | | | −9900 |
+
+Amounts and fees are Stripe's own, never worked out by the app.
+
+**The database itself refuses** an entry with fewer than two lines or a sum
+other than zero, a line added to an older entry, and any change, delete or
+truncate. The app's login can only read and call fixed functions. A correction
+is a new entry, made by the database owner
+([how](docs/operations.md#correct-a-wrong-entry)).
+
+**One Stripe movement, one entry.** Each change to the Stripe balance has its
+own id (`txn_...`). A repeated or late message finds it already booked. The same
+id with other amounts is an error.
+
+**Money first, ticket second.** An order becomes paid only after its payment is
+in the books. If Postgres is down there is no ticket yet. If Redis fails
+afterwards, the books are right and the ticket follows on the next look.
+
+## Refunds
+
+A buyer can return some or all tickets from the ticket page. **You get back
+everything you paid for the returned tickets, the 10% service fee included, in
+proportion.** Stripe does not return its fee. ConTicx carries it. Tickets can be
+returned until the show starts.
+
+1. The page shows the exact amount and the buyer confirms it.
+2. The app looks at the payment at Stripe, so a refund made elsewhere counts.
+   Then Postgres locks the order, checks it and saves the request, which sets
+   the tickets and money aside.
+3. Stripe gets the refund, with the request id as repeat key.
+4. The app books what Stripe lists, then frees the seats.
+
+- **Two at once:** the second waits for the lock and sees the first. Together
+  they can't take more than was paid.
+- **Unsure answer** (timeout, server error, anything unknown): the request stays
+  open. A repeat looks for it at Stripe before sending it again. Only a short
+  list of clear refusals ends it and gives the tickets back.
+- **20-hour limit:** Stripe may forget a repeat key after 24 hours. A request
+  still open after 20 hours is never sent again. A person takes over.
+- **Fails later:** the money is booked back, the tickets stay returned (their
+  seats may be sold again), and a person decides.
+
+**Nothing runs by itself.** An open request moves on when the buyer's page
+repeats it, or on a status check once it is a minute old. `finishOpenRefunds`
+exists for the rest, such as a seat that wasn't freed because Redis failed at
+the last step, but nothing calls it on a schedule yet.
+
 ## Key decisions
 
 | Decision | Why |
@@ -107,6 +171,8 @@ Stripe, reads it again, and frees the seats only if it is `canceled`. A
 | Stripe's messages are signature-checked and only mean "look at this payment". The app reads it again and matches id, order, amount and currency. | Forged, late, repeated or out-of-order messages can't mark an order paid wrongly. |
 | Messages, status checks and hold expiry share one status rule (`lib/payment-policy.ts`): `succeeded` is paid, `canceled` frees the seats, anything else stays open. | The three paths can't disagree. |
 | A payment made for one of our orders that can't take it is flagged for a person. | It is never silently dropped. |
+| A refund request is saved in Postgres before Stripe hears of it. | Two requests can't give back more than was paid, and a crash leaves a trace. |
+| Money is booked from Stripe's balance movements, by functions in the database. | No movement counts twice, and the app can't edit the books. |
 | A booking-attempt id, one per *Get tickets* click, is bound to one order. | Reloads and retries return the same order, hold and price. |
 | Guests instead of accounts: a random HttpOnly cookie. Only its hash is stored. | Order ids are not access credentials. |
 | If Postgres knows orders for a tier but Redis has no seat counter, booking stops. | Lost Redis data must not put sold seats back on sale. |
@@ -123,6 +189,7 @@ Stripe, reads it again, and frees the seats only if it is `canceled`. A
   order's status from Stripe on the server until it resolves.
 - Tickets show doors and show times, a QR code of the order id, and an
   **Add to calendar (.ics)** download.
+- Return some or all tickets and get the money back.
 - **My Tickets** lists the orders this browser owns.
 
 ## Run the demo locally
@@ -205,13 +272,13 @@ npm run typecheck          # next typegen && tsc --noEmit
 npm run test:unit          # no Docker needed
 npm test                   # unit + integration (Docker services required)
 npm run build
-npm run test:stripe        # 8 checks against Stripe's real test mode, needs a test key
+npm run test:stripe        # 10 checks against Stripe's real test mode, needs a test key
 ```
 
-411 tests in 35 files (110 unit, 301 integration). Integration tests call the
-real route handlers against a local Redis and Postgres and a stand-in for
-Stripe, and check stored data and the requests made, not only HTTP responses. A guard on `fetch` blocks any
-non-local address. Details, including what the tests do not prove, are in
+686 tests in 40 files (140 unit, 546 integration).
+Integration tests call the real route handlers against a local Redis and
+Postgres and a stand-in for Stripe, and check stored data and the requests
+made, not only HTTP responses. A guard on `fetch` blocks any non-local address. Details, including what the tests do not prove, are in
 [`docs/testing.md`](docs/testing.md).
 
 `scripts/spike-test.ts` sends concurrent bookings to a local instance and
@@ -220,8 +287,8 @@ checks the seat counter.
 ## Observability
 
 This is **structured logging with request correlation, not distributed
-tracing**. The booking, order-status, and webhook routes run inside a small
-wrapper ([`lib/log.ts`](lib/log.ts)) that gives each request a
+tracing**. The booking, order-status, refund and webhook routes run inside a
+small wrapper ([`lib/log.ts`](lib/log.ts)) that gives each request a
 server-generated id, returns it as `X-Request-Id`, and writes one JSON line
 through the runtime console:
 
@@ -243,13 +310,16 @@ No external monitoring service or logging dependency is used.
 - **Test mode only.** Live keys are refused. Cards and US dollars only.
 - **Not checked against real Stripe by the automated tests.** They use a
   stand-in.
-- **Refunds are off.** The refund endpoint answers `503`. A refund made in the
-  Stripe dashboard is not picked up: the ticket stays valid.
+- **A refund made in the Stripe dashboard is picked up only when something
+  looks at that order:** a message from Stripe or a status check. A full one
+  cancels the tickets. After a part one the tickets stay valid and the order is
+  flagged for a person.
+- **Disputes and payouts aren't booked.**
 - **ConTicx counts as the seller.** A real ticket shop would owe most of the
   money to the event organiser. That is not modelled.
-- **No background recovery.** Uncertain or refused payments stay held and are
-  flagged for a person. Flags are not cleared automatically. See
-  [`docs/operations.md`](docs/operations.md).
+- **No background recovery.** Unfinished refunds wait for a request. Uncertain
+  or refused payments stay held and are flagged for a person. Flags are not
+  cleared automatically. See [`docs/operations.md`](docs/operations.md).
 - **No organizer view** and no admin login.
 - **Same-browser tickets only.** No accounts, email or recovery on another
   device.
@@ -271,7 +341,7 @@ are disabled in [`vercel.json`](vercel.json), so merging does not change it.
 
 - [`docs/testing.md`](docs/testing.md): how the tests work and what they show.
 - [`docs/operations.md`](docs/operations.md): database setup, the operator
-  report, unresolved orders.
+  report, the books, unresolved orders and refunds.
 - [`docs/deploy-prerequisites.md`](docs/deploy-prerequisites.md): what must be
   true before a deployment.
 - [`docs/walkthrough.md`](docs/walkthrough.md): demo recording script.

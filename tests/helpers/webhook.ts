@@ -41,6 +41,19 @@ export function eventBody(options: {
   });
 }
 
+// A message about a refund: it names its payment, as Stripe's does.
+export function signedRefundEvent(type: string, refundId: string, paymentId: string): Request {
+  const body = JSON.stringify({
+    id: `evt_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    object: "event",
+    type,
+    livemode: false,
+    created: Math.floor(Date.now() / 1000),
+    data: { object: { id: refundId, object: "refund", payment_intent: paymentId } },
+  });
+  return makeWebhookRequest(body, signWebhookBody(body));
+}
+
 export function signedEvent(options: Parameters<typeof eventBody>[0]): Request {
   const body = eventBody(options);
   return makeWebhookRequest(body, signWebhookBody(body));
