@@ -2,7 +2,9 @@
 
 The numbers in the README and where they come from. Run on 2026-12-28 on a Mac
 (Node 23, Docker), code at commit `ac19aa4`. Everything ran against the
-stand-in for Stripe. **Nothing here has run against real Stripe yet.**
+stand-in for Stripe, except the 11 checks against Stripe's real test mode
+(`npm run test:stripe`): 11 of 11 passed on 2026-12-31, run by hand. They are
+not part of CI.
 
 ## Tests
 
@@ -53,4 +55,4 @@ No failure showed a wrong amount.
 | 20 hours, 15 minutes | `RESEND_LIMIT_MS` in `lib/refunds.ts`, `SETTLE_SECONDS` in `lib/daily-check.ts`; tested in `refunds.test.ts` and `daily-check.test.ts` |
 | Break-it runs: 5, 10, 40 and 150 | `BREAK_IT_BUCKETS` in `lib/rate-limit.ts`; tested in `break-it.test.ts` |
 | 60 bookings an hour, 5 times that a day | `DEFAULT_BOOKINGS_PER_HOUR` in `lib/rate-limit.ts` |
-| 11 checks against real test mode | `tests/live/stripe.test.ts`. Not run yet |
+| 11 checks against real test mode | `tests/live/stripe.test.ts`. 11 of 11 passed on 2026-12-31, run by hand, not part of CI |
